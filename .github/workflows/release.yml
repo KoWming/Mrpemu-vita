@@ -112,7 +112,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config libssl-dev python3 python3-pil \
+            build-essential cmake pkg-config libssl-dev python3 python3-pil python3-numpy \
             bzip2 xz-utils curl ca-certificates git
 
       - name: Cache VitaSDK toolchain
@@ -121,6 +121,7 @@ jobs:
         with:
           path: ~/vitasdk
           key: vitasdk-linux-x86_64-mrpemu-v2
+          save-always: true
 
       - name: Install VitaSDK & required portlibs
         if: steps.cache-vitasdk.outputs.cache-hit != 'true'
