@@ -1,0 +1,50 @@
+[package]
+name = "mrp-vita-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MPL-2.0"
+
+[workspace]
+
+[features]
+default = []
+skymrp = ["dep:skymrp"]
+thumb-decode-reference = ["skymrp", "skymrp/thumb-decode-reference"]
+arm-decode-reference = ["skymrp", "skymrp/arm-decode-reference"]
+
+[[bin]]
+name = "mrp-probe"
+path = "src/bin/probe.rs"
+required-features = ["skymrp"]
+
+[[example]]
+name = "background_probe"
+required-features = ["skymrp"]
+
+[dependencies]
+skymrp = { path = "../skymrp-emu", default-features = false, features = ["embedded", "lua"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+encoding_rs = "0.8"
+flate2 = "1.0"
+
+[target.'cfg(target_os = "vita")'.dependencies]
+vitasdk-sys = { version = "0.3.3", features = [
+    "SceAudio_stub",
+    "SceNet_stub",
+    "SceNetCtl_stub",
+    "SceHttp_stub",
+    "SceSsl_stub",
+    "SceSysmodule_stub",
+] }
+
+[build-dependencies]
+cc = "1.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+panic = "unwind"

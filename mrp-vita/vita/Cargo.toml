@@ -1,0 +1,55 @@
+[package]
+name = "mrp-vita-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+# Builds the matching A/B control; default uses the Thumb lookup classifier.
+thumb-decode-reference = ["mrp-vita-host/thumb-decode-reference"]
+arm-decode-reference = ["mrp-vita-host/arm-decode-reference"]
+
+[dependencies]
+crc32fast = "1.5"
+mrp-vita-host = { path = "..", features = ["skymrp"] }
+mrp-vita-js-bridge = { path = "../bridge" }
+pocketjs-vita = { path = "../../pocketjs/hosts/vita", default-features = false }
+vita2d-sys = "0.1.1"
+vitasdk-sys = { version = "0.3.3", features = [
+    "SceAudio_stub",
+    "SceGxm_stub",
+    "SceCtrl_stub",
+    "SceLibKernel_stub",
+    "ScePower_stub",
+    "SceSysmem_stub",
+    "SceKernelThreadMgr_stub",
+    "SceSysmodule_stub",
+    "SceNet_stub",
+    "SceNetCtl_stub",
+    "SceHttp_stub",
+    "SceSsl_stub",
+] }
+
+[package.metadata.vita]
+title_id = "MRPVITA01"
+title_name = "MRP Vita Development"
+
+[package.metadata.vita.profile.release]
+strip_symbols = false
+
+[patch.crates-io]
+lua-src = { path = "../vendor/lua-src" }
+mlua-sys = { path = "../vendor/mlua-sys" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+# Hold the 00.28 LTO setting fixed for both decoder A/B builds.
+# SCE metadata headroom is reserved independently by build.rs.
+lto = "fat"
+codegen-units = 1

@@ -1,0 +1,71 @@
+[workspace]
+members = ["web"]
+default-members = ["."]
+
+[workspace.package]
+version = "0.3.1"
+edition = "2021"
+license = "MPL-2.0"
+authors = ["skymrp project contributors"]
+homepage = "https://skymrp.org/"
+
+[package]
+name = "skymrp"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+homepage = { workspace = true }
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "skymrp"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "hosted_abort_probe"
+required-features = ["embedded"]
+
+[features]
+default = ["desktop", "static", "dynarmic"]
+desktop = ["dep:sdl2", "dep:sdl2-sys", "dep:skymrp_sonivox_wrapper"]
+embedded = []
+# Diagnostic A/B control: retain the original linear Thumb classifier.
+thumb-decode-reference = ["arm32_cpu/thumb-decode-reference"]
+arm-decode-reference = ["arm32_cpu/arm-decode-reference"]
+dynarmic = ["dep:skymrp_dynarmic_wrapper"]
+lua = ["dep:lunify", "dep:mlua"]
+static = ["desktop", "sdl2/bundled", "sdl2/static-link"]
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[workspace.dependencies]
+cc = "1.0.77"
+cmake = "0.1.49"
+rusty-hook = "0.11.2"
+
+[dependencies]
+# Vendored: upstream 0.1.2 misdecodes ARMv5TE SMULxy/SMLAxy. See
+# vendor/arm32_cpu/Cargo.toml for the complete list of local changes.
+arm32_cpu = { path = "vendor/arm32_cpu" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crc32fast = "1.5"
+encoding_rs = "0.8"
+fast-md5 = "1.0"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lunify = { path = "vendor/lunify", optional = true }
+mlua = { version = "0.12", features = ["lua51", "vendored"], optional = true }
+sdl2 = { version = "0.38.0", features = ["unsafe_textures"], optional = true }
+sdl2-sys = { version = "0.38.0", optional = true }
+skymrp_sonivox_wrapper = { path = "src/audio/sonivox_wrapper", optional = true }
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+skymrp_dynarmic_wrapper = { path = "src/cpu/dynarmic_wrapper", optional = true }
+
+[build-dependencies]
+cc = { workspace = true }
+cmake = { workspace = true }
+rusty-hook = { workspace = true }

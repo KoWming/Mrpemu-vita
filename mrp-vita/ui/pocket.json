@@ -1,0 +1,16 @@
+{
+  "$schema": "https://pocketjs.dev/schema/pocket-2.json",
+  "pocket": 2,
+  "id": "dev.mrp.vita.ui",
+  "name": "mrp-vita-ui",
+  "title": "MRP Vita",
+  "version": "0.1.0",
+  "engine": { "capabilities": { "requires": ["text.glyphs.baked", "input.buttons"] } },
+  "app": {
+    "entry": "src/main.tsx",
+    "output": "mrp-vita-ui",
+    "framework": "solid",
+    "viewport": { "fixed": { "logical": [480, 272], "presentation": "integer-fit" } },
+    "aot": false
+  }
+}

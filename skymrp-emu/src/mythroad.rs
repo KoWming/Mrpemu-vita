@@ -1,0 +1,2334 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+use crate::abi::CallResult;
+use crate::abi::{CallFromHost, DotDotDot, GuestFunction};
+use crate::audio;
+use crate::dsm;
+use crate::editbox::{EditBox, EDIT_HANDLE};
+use crate::encoding;
+use crate::font;
+use crate::gzip;
+use crate::haptics;
+use crate::libc;
+#[cfg(feature = "lua")]
+use crate::lua::LuaRuntime;
+use crate::md5::{self, Md5State};
+use crate::mem::{
+    guest_size_of, ConstPtr, ConstVoidPtr, GuestUSize, GuestVar, HeapAllocator, Memory, MutPtr,
+    MutVoidPtr, Ptr, SafeRead,
+};
+use crate::syscall::{export_c_data, export_c_func, Export, FunctionExports};
+use crate::Environment;
+use chrono::{Datelike, Local, Timelike};
+
+mod fs;
+pub(crate) mod graphics;
+pub(crate) mod network;
+use self::fs::{
+    mr_close, mr_find_get_next, mr_find_start, mr_find_stop, mr_get_len, mr_info, mr_mkdir,
+    mr_open, mr_read, mr_read_file, mr_remove, mr_rename, mr_rmdir, mr_seek, mr_write,
+};
+use graphics::{
+    bitmap_check, disp_up_ex, draw_bitmap, draw_bitmap_ex, draw_point, draw_rect, draw_text,
+    draw_text_ex, mr_draw_bitmap, mr_draw_region, mr_eff_set_con, mr_get_char_bitmap,
+    mr_get_screen_info, mr_plat_draw_char, mr_transbitmap_draw, MrBitmap, MrSprite, MrTile,
+};
+use network::{
+    mr_close_network, mr_close_socket, mr_connect, mr_get_host_by_name, mr_init_network, mr_recv,
+    mr_recvfrom, mr_send, mr_sendto, mr_socket,
+};
+
+pub(crate) const BITMAPMAX: GuestUSize = 30;
+pub(crate) const SPRITEMAX: GuestUSize = 10;
+pub(crate) const TILEMAX: GuestUSize = 3;
+pub(crate) const SOUNDMAX: GuestUSize = 5;
+const MR_EXIT_EVENT: i32 = 8;
+pub(crate) const ACI_MAX_CHANNELS: usize = 8;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaStatus {
+    Idle = 1,
+    Playing = 2,
+    Paused = 3,
+}
+
+pub(crate) struct MediaState {
+    pub media_buf: Vec<u8>,
+    pub media_type: audio::SoundType,
+    pub media_status: MediaStatus,
+    pub media_loop: bool,
+    pub media_volume: u8,
+    pub aci_channels: [Option<(audio::SoundType, Vec<u8>)>; ACI_MAX_CHANNELS],
+}
+
+impl MediaState {
+    pub fn new() -> Self {
+        Self {
+            media_buf: Vec::new(),
+            media_type: audio::SoundType::Midi,
+            media_status: MediaStatus::Idle,
+            media_loop: false,
+            media_volume: 5,
+            aci_channels: std::array::from_fn(|_| None),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.media_buf.clear();
+        self.media_type = audio::SoundType::Midi;
+        self.media_status = MediaStatus::Idle;
+        self.media_loop = false;
+        self.media_volume = 5;
+        for ch in &mut self.aci_channels {
+            *ch = None;
+        }
+    }
+}
+
+pub struct Mythroad {
+    pub state: State,
+    pub font: font::Font,
+    #[cfg(feature = "lua")]
+    pub(crate) lua: LuaRuntime,
+    pub(crate) restart_timer_name: ConstPtr<u8>,
+    pub(crate) editbox: Option<EditBox>,
+    pub(crate) edit_text: MutPtr<u8>,
+    pub(crate) edit_text_len: u32,
+    pub(crate) display_buf: Vec<u8>,
+    pub(crate) memory_pack_cache: std::collections::HashMap<u32, (u32, std::collections::HashMap<String, crate::mrp::MrpEntry>)>,
+    pub(crate) media: MediaState,
+}
+
+impl Mythroad {
+    pub fn new(mem: &mut Memory, screen_size: (u32, u32)) -> Mythroad {
+        let state = State::new(mem, screen_size);
+        #[cfg(feature = "lua")]
+        let lua = {
+            let guest_handle = state.vm_state.ptr().to_bits();
+            state.vm_state.set(mem, guest_handle);
+            LuaRuntime::new(guest_handle)
+        };
+        let restart_timer_name = mem.alloc_and_write_cstr(b"restart").cast_const();
+
+        Self {
+            state,
+            font: font::Font::new(mem),
+            #[cfg(feature = "lua")]
+            lua,
+            restart_timer_name,
+            editbox: None,
+            edit_text: MutPtr::null(),
+            edit_text_len: 0,
+            display_buf: vec![0u8; (screen_size.0 as usize) * (screen_size.1 as usize) * 2],
+            memory_pack_cache: std::collections::HashMap::new(),
+            media: MediaState::new(),
+        }
+    }
+
+    pub fn register_app(&self, mem: &mut Memory, index: i32, ptr: MutPtr<u8>) -> bool {
+        let Ok(index) = u32::try_from(index) else {
+            return false;
+        };
+        if index >= MR_M0_FILES {
+            return false;
+        }
+
+        mem.write(self.state.mr_m0_files + index, ptr.to_bits());
+        true
+    }
+}
+
+#[repr(i32)]
+pub enum MrResult {
+    Failed = -1,
+    Success = 0,
+    Ignored = 1,
+    Waiting = 2,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MrRunState {
+    Idle = 0,
+    Run = 1,
+    Pause = 2,
+    Restart = 3,
+    Stop = 4,
+    Error = 5,
+}
+
+impl Default for MrRunState {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MrTimerState {
+    Idle = 0,
+    Running = 1,
+    Suspended = 2,
+    Error = 3,
+}
+
+impl Default for MrTimerState {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MrSound {
+    pub p: MutVoidPtr,
+    pub buflen: u32,
+    pub type_: i32,
+}
+
+unsafe impl SafeRead for MrSound {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MrAppInfo {
+    pub id: i32,
+    pub ver: i32,
+    pub sid_name: MutPtr<u8>,
+    pub ram: i32,
+}
+
+unsafe impl SafeRead for MrAppInfo {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MrDatetime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+unsafe impl SafeRead for MrDatetime {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MrUserInfo {
+    pub imei: [u8; 16],
+    pub imsi: [u8; 16],
+    pub manufactory: [u8; 8],
+    pub r#type: [u8; 8],
+    pub ver: u32,
+    pub spare: [u8; 12],
+}
+
+unsafe impl SafeRead for MrUserInfo {}
+
+impl Default for MrUserInfo {
+    fn default() -> Self {
+        Self {
+            imei: *b"864086040622841\0",
+            imsi: *b"460019707327302\0",
+            manufactory: *b"SkyMRP\0\0",
+            r#type: *b"SkyMRP\0\0",
+            ver: make_plat_version(1, 8, 0, 18, 0),
+            spare: [0; 12],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DsmDiskInfo {
+    pub total: u32,
+    pub total_unit: u32,
+    pub available: u32,
+    pub available_unit: u32,
+}
+
+unsafe impl SafeRead for DsmDiskInfo {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MrEvent {
+    pub code: i32,
+    pub param0: i32,
+    pub param1: i32,
+    pub param2: i32,
+    pub param3: i32,
+}
+
+impl MrEvent {
+    pub fn new(code: i32, param0: i32, param1: i32) -> Self {
+        Self {
+            code,
+            param0,
+            param1,
+            param2: 0,
+            param3: 0,
+        }
+    }
+}
+
+unsafe impl SafeRead for MrEvent {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LgMemFreeBlock {
+    pub next: u32,
+    pub len: u32,
+}
+
+unsafe impl SafeRead for LgMemFreeBlock {}
+
+pub struct MrHeap {
+    pub mem_base: GuestVar<MutPtr<u8>>,
+    pub mem_len: GuestVar<i32>,
+    pub mem_end: GuestVar<MutPtr<u8>>,
+    pub mem_left: GuestVar<i32>,
+    pub mem_min: GuestVar<u32>,
+    pub mem_top: GuestVar<u32>,
+    // Sentinel outside the heap; next is an offset from LG_mem_base.
+    pub mem_free: MutPtr<LgMemFreeBlock>,
+    allocator: Option<HeapAllocator>,
+    /// Validated `(free_block_offset, head_next_at_save)` hint for O(1) ascending `mr_free` scans.
+    free_hint: Option<(GuestUSize, GuestUSize)>,
+}
+
+impl MrHeap {
+    pub const MR_HEAP_LEN: GuestUSize = 4 * 1024 * 1024;
+    const FREE_BLOCK_SIZE: GuestUSize = guest_size_of::<LgMemFreeBlock>();
+
+    pub fn new(mem: &mut Memory) -> Self {
+        Self {
+            mem_base: GuestVar::new(mem, MutPtr::<u8>::null()),
+            mem_len: GuestVar::new(mem, 0i32),
+            mem_end: GuestVar::new(mem, MutPtr::<u8>::null()),
+            mem_left: GuestVar::new(mem, 0i32),
+            mem_min: GuestVar::new(mem, 0u32),
+            mem_top: GuestVar::new(mem, 0u32),
+            mem_free: mem.alloc_and_write(LgMemFreeBlock::default()),
+            allocator: None,
+            free_hint: None,
+        }
+    }
+
+    pub fn create(&mut self, mem: &mut Memory) -> Option<(GuestUSize, GuestUSize)> {
+        self.create_with_len(mem, Self::MR_HEAP_LEN)
+    }
+
+    pub fn create_with_len(&mut self, mem: &mut Memory, heap_len: GuestUSize) -> Option<(GuestUSize, GuestUSize)> {
+        if self.allocator.is_some() {
+            let base = self.mem_base.get(mem).to_bits();
+            let len = self.mem_len.get(mem).try_into().ok()?;
+            return Some((base, len));
+        }
+
+        let heap = mem.create_heap(heap_len);
+        let (base, size) = heap.base_chunk()?;
+
+        self.mem_base.set(mem, MutPtr::from_bits(base));
+        self.mem_len.set(mem, size as i32);
+        self.mem_end.set(mem, MutPtr::from_bits(base + size));
+        self.mem_left.set(mem, size as i32);
+        self.mem_min.set(mem, size);
+        self.mem_top.set(mem, 0);
+        mem.write(self.mem_free, LgMemFreeBlock::default());
+        mem.write(
+            MutPtr::from_bits(base),
+            LgMemFreeBlock {
+                next: size,
+                len: size,
+            },
+        );
+        self.allocator = Some(heap);
+        self.free_hint = None;
+
+        Some((base, size))
+    }
+
+    pub fn destroy(&mut self, mem: &mut Memory) {
+        if let Some(heap) = self.allocator.take() {
+            mem.destroy_heap(heap);
+        }
+
+        self.mem_base.set(mem, MutPtr::<u8>::null());
+        self.mem_len.set(mem, 0);
+        self.mem_end.set(mem, MutPtr::<u8>::null());
+        self.mem_left.set(mem, 0);
+        self.mem_min.set(mem, 0);
+        self.mem_top.set(mem, 0);
+        mem.write(self.mem_free, LgMemFreeBlock::default());
+        self.free_hint = None;
+    }
+
+    pub fn malloc(&mut self, mem: &mut Memory, len: u32) -> MutVoidPtr {
+        let Some(len) = Self::aligned_size(len) else {
+            log!("Mythroad: mr_malloc size overflow");
+            return MutVoidPtr::null();
+        };
+        if len == 0 {
+            return MutVoidPtr::null();
+        }
+
+        if self.allocator.is_none() && self.create(mem).is_none() {
+            log!("Mythroad: mr_malloc failed to initialize heap");
+            return MutVoidPtr::null();
+        }
+
+        let Ok(mem_left) = self.mem_left.get(mem).try_into() else {
+            log!("Mythroad: mr_malloc found invalid LG_mem_left");
+            return MutVoidPtr::null();
+        };
+        if len >= mem_left {
+            log!("Mythroad: mr_malloc cannot allocate {len:#x} bytes with {mem_left:#x} left");
+            return MutVoidPtr::null();
+        }
+
+        let base = self.mem_base.get(mem).to_bits();
+        let heap_end = self.mem_end.get(mem).to_bits();
+        let Some(heap_len) = heap_end.checked_sub(base).filter(|&len| len > 0) else {
+            log!("Mythroad: mr_malloc invalid heap span ({base:#x}..{heap_end:#x})");
+            return MutVoidPtr::null();
+        };
+        if heap_end > crate::mem::LINEAR_MEMORY_SIZE {
+            log!("Mythroad: mr_malloc heap exceeds linear memory");
+            return MutVoidPtr::null();
+        }
+        let mut previous_ptr = self.mem_free;
+        let mut previous = mem.read(previous_ptr);
+        let mut current_offset = previous.next;
+
+        // Free-list links are offsets relative to LG_mem_base.
+        // Walk directly over the bounded guest heap slice to avoid per-node Memory bounds checks.
+        let found = {
+            let heap_slice = mem.bytes_at(ConstPtr::from_bits(base), heap_len);
+            let mut result = None;
+            while current_offset < heap_len {
+                let Some(current) = Self::read_free_block_slice(heap_slice, heap_len, current_offset)
+                else {
+                    log!("Mythroad: mr_malloc found a corrupted free list");
+                    return MutVoidPtr::null();
+                };
+                let current_ptr = MutPtr::from_bits(base + current_offset);
+
+                if current.len >= len {
+                    result = Some((previous_ptr, previous, current_offset, current_ptr, current));
+                    break;
+                }
+
+                if current.next <= current_offset {
+                    log!("Mythroad: mr_malloc detected non-monotonic free list ({current_offset:#x} -> {:#x})", current.next);
+                    return MutVoidPtr::null();
+                }
+                previous_ptr = current_ptr;
+                previous = current;
+                current_offset = current.next;
+            }
+            result
+        };
+
+        if let Some((previous_ptr, mut previous, current_offset, current_ptr, current)) = found {
+            if current.len == len {
+                previous.next = current.next;
+                mem.write(previous_ptr, previous);
+                if self.free_hint.is_some_and(|(h, _)| h == current_offset) {
+                    self.free_hint = None;
+                } else if let Some((h, _)) = self.free_hint {
+                    let head_next = mem.read(self.mem_free).next;
+                    self.free_hint = Some((h, head_next));
+                }
+            } else {
+                let remainder_offset = current_offset + len;
+                let remainder_ptr = MutPtr::from_bits(base + remainder_offset);
+                mem.write(
+                    remainder_ptr,
+                    LgMemFreeBlock {
+                        next: current.next,
+                        len: current.len - len,
+                    },
+                );
+                previous.next = remainder_offset;
+                mem.write(previous_ptr, previous);
+                if self.free_hint.is_some_and(|(h, _)| h == current_offset) {
+                    let head_next = mem.read(self.mem_free).next;
+                    self.free_hint = Some((remainder_offset, head_next));
+                } else if let Some((h, _)) = self.free_hint {
+                    let head_next = mem.read(self.mem_free).next;
+                    self.free_hint = Some((h, head_next));
+                }
+            }
+
+            let left = mem_left - len;
+            self.mem_left.set(mem, left as i32);
+            self.mem_min.update(mem, |min| min.min(left));
+            self.mem_top
+                .update(mem, |top| top.max(current_offset + len));
+            return MutPtr::<u8>::from_bits(current_ptr.to_bits()).cast_void();
+        }
+
+        if current_offset != heap_len {
+            log!("Mythroad: mr_malloc found a corrupted free-list terminator");
+        } else {
+            log!("Mythroad: mr_malloc could not find a contiguous {len:#x}-byte block");
+        }
+        MutVoidPtr::null()
+    }
+
+    pub fn free(&mut self, mem: &mut Memory, ptr: MutVoidPtr, len: u32) {
+        let Some(len) = Self::aligned_size(len) else {
+            log!("Mythroad: mr_free size overflow");
+            return;
+        };
+        if ptr.is_null() || len == 0 || self.allocator.is_none() {
+            return;
+        }
+
+        let base = self.mem_base.get(mem).to_bits();
+        let heap_end = self.mem_end.get(mem).to_bits();
+        let Some(heap_len) = heap_end.checked_sub(base).filter(|&len| len > 0) else {
+            log!("Mythroad: mr_free invalid heap span ({base:#x}..{heap_end:#x})");
+            return;
+        };
+        if heap_end > crate::mem::LINEAR_MEMORY_SIZE {
+            log!("Mythroad: mr_free heap exceeds linear memory");
+            return;
+        }
+        let ptr_bits = ptr.to_bits();
+        let Some(offset) = ptr_bits.checked_sub(base) else {
+            log_dbg!("Mythroad: mr_free address is below LG_mem_base ({ptr_bits:#x} < {base:#x})");
+            return;
+        };
+        let Some(block_end) = offset.checked_add(len) else {
+            log!("Mythroad: mr_free range overflow");
+            return;
+        };
+        if offset >= heap_len || block_end > heap_len {
+            log!("Mythroad: mr_free range is outside the heap");
+            return;
+        }
+
+        let mut previous_ptr = self.mem_free;
+        let mut previous = mem.read(previous_ptr);
+        let mut previous_offset = None;
+        let mut next_offset = previous.next;
+
+        // Keep the list address-ordered so adjacent blocks can be coalesced.
+        let next_block = {
+            let heap_slice = mem.bytes_at(ConstPtr::from_bits(base), heap_len);
+            if let Some((hint_off, expected_head_next)) = self.free_hint {
+                if previous.next == expected_head_next && expected_head_next <= hint_off && hint_off < offset {
+                    if let Some(hint_blk) = Self::read_free_block_slice(heap_slice, heap_len, hint_off) {
+                        if hint_blk.next > hint_off && hint_off.saturating_add(hint_blk.len) <= offset {
+                            previous_ptr = MutPtr::from_bits(base + hint_off);
+                            previous = hint_blk;
+                            previous_offset = Some(hint_off);
+                            next_offset = hint_blk.next;
+                        }
+                    }
+                }
+            }
+            while next_offset < heap_len && next_offset < offset {
+                let Some(next) = Self::read_free_block_slice(heap_slice, heap_len, next_offset)
+                else {
+                    log!("Mythroad: mr_free found a corrupted free list");
+                    return;
+                };
+                if next.next <= next_offset {
+                    log!("Mythroad: mr_free detected non-monotonic free list ({next_offset:#x} -> {:#x})", next.next);
+                    return;
+                }
+                previous_ptr = MutPtr::from_bits(base + next_offset);
+                previous = next;
+                previous_offset = Some(next_offset);
+                next_offset = next.next;
+            }
+
+            if next_offset > heap_len
+                || previous_offset == Some(offset)
+                || (next_offset < heap_len && next_offset == offset)
+            {
+                log_dbg!("Mythroad: mr_free found an invalid or already free block (offset={offset:#x})");
+                return;
+            }
+
+            if next_offset < heap_len {
+                let Some(next) = Self::read_free_block_slice(heap_slice, heap_len, next_offset)
+                else {
+                    log!("Mythroad: mr_free found a corrupted next block");
+                    return;
+                };
+                Some(next)
+            } else {
+                None
+            }
+        };
+
+        if let Some(previous_offset) = previous_offset {
+            let Some(previous_end) = previous_offset.checked_add(previous.len) else {
+                log!("Mythroad: mr_free found a corrupted previous block");
+                return;
+            };
+            if previous_end > offset {
+                log!("Mythroad: mr_free overlaps the previous free block");
+                return;
+            }
+        }
+        if next_offset < heap_len && block_end > next_offset {
+            log!("Mythroad: mr_free overlaps the next free block");
+            return;
+        }
+
+        let (free_ptr, mut free_block) = if previous_offset
+            .is_some_and(|previous_offset| previous_offset + previous.len == offset)
+        {
+            previous.len += len;
+            (previous_ptr, previous)
+        } else {
+            previous.next = offset;
+            mem.write(previous_ptr, previous);
+            (
+                MutPtr::from_bits(ptr_bits),
+                LgMemFreeBlock {
+                    next: next_offset,
+                    len,
+                },
+            )
+        };
+
+        if next_offset < heap_len && block_end == next_offset {
+            let next = next_block.unwrap();
+            free_block.next = next.next;
+            free_block.len += next.len;
+        }
+        mem.write(free_ptr, free_block);
+        let head_next = mem.read(self.mem_free).next;
+        self.free_hint = Some((free_ptr.to_bits() - base, head_next));
+
+        let max_left = i32::try_from(heap_len).unwrap_or(i32::MAX);
+        let left = self
+            .mem_left
+            .get(mem)
+            .saturating_add(len as i32)
+            .min(max_left);
+        self.mem_left.set(mem, left);
+    }
+
+    fn aligned_size(len: GuestUSize) -> Option<GuestUSize> {
+        len.checked_add(Self::FREE_BLOCK_SIZE - 1)
+            .map(|len| len & !(Self::FREE_BLOCK_SIZE - 1))
+    }
+
+    #[inline(always)]
+    fn read_free_block_slice(
+        heap_slice: &[u8],
+        heap_len: GuestUSize,
+        offset: GuestUSize,
+    ) -> Option<LgMemFreeBlock> {
+        let header_end = offset.checked_add(Self::FREE_BLOCK_SIZE)?;
+        if header_end > heap_len {
+            return None;
+        }
+        let off = offset as usize;
+        let next = u32::from_le_bytes([
+            heap_slice[off],
+            heap_slice[off + 1],
+            heap_slice[off + 2],
+            heap_slice[off + 3],
+        ]);
+        let len = u32::from_le_bytes([
+            heap_slice[off + 4],
+            heap_slice[off + 5],
+            heap_slice[off + 6],
+            heap_slice[off + 7],
+        ]);
+        let block_end = offset.checked_add(len)?;
+        if len < Self::FREE_BLOCK_SIZE || block_end > heap_len || next > heap_len {
+            return None;
+        }
+        Some(LgMemFreeBlock { next, len })
+    }
+}
+
+#[cfg(test)]
+mod mr_heap_tests {
+    use super::*;
+
+    #[test]
+    fn allocates_and_coalesces_guest_free_blocks() {
+        let mut mem = Memory::new();
+        let mut heap = MrHeap::new(&mut mem);
+        let (base, size) = heap.create(&mut mem).unwrap();
+
+        assert_eq!(mem.read(heap.mem_free), LgMemFreeBlock { next: 0, len: 0 });
+        assert_eq!(
+            mem.read(MutPtr::<LgMemFreeBlock>::from_bits(base)),
+            LgMemFreeBlock {
+                next: size,
+                len: size,
+            }
+        );
+
+        let first = heap.malloc(&mut mem, 1);
+        let second = heap.malloc(&mut mem, 16);
+        assert_eq!(first.to_bits(), base);
+        assert_eq!(second.to_bits(), base + 8);
+
+        heap.free(&mut mem, first, 1);
+        let reused = heap.malloc(&mut mem, 8);
+        assert_eq!(reused, first);
+
+        heap.free(&mut mem, reused, 8);
+        heap.free(&mut mem, second, 16);
+        assert_eq!(heap.mem_left.get(&mem), size as i32);
+        assert_eq!(
+            mem.read(MutPtr::<LgMemFreeBlock>::from_bits(base)),
+            LgMemFreeBlock {
+                next: size,
+                len: size,
+            }
+        );
+    }
+
+    #[test]
+    fn allocation_observes_guest_free_list_changes() {
+        let mut mem = Memory::new();
+        let mut heap = MrHeap::new(&mut mem);
+        let (base, size) = heap.create(&mut mem).unwrap();
+        let offset = 0x1000;
+
+        mem.write(
+            heap.mem_free,
+            LgMemFreeBlock {
+                next: offset,
+                len: 0,
+            },
+        );
+        mem.write(
+            MutPtr::from_bits(base + offset),
+            LgMemFreeBlock {
+                next: size,
+                len: size - offset,
+            },
+        );
+        heap.mem_left.set(&mut mem, (size - offset) as i32);
+
+        assert_eq!(heap.malloc(&mut mem, 16).to_bits(), base + offset);
+    }
+}
+
+pub struct State {
+    pub mr_c_function_p: MutVoidPtr,
+    pub mr_c_function_p_len: u32,
+    pub mr_c_function: GuestFunction,
+    pub mr_state: GuestVar<u32>,
+    pub mr_timer_state: GuestVar<u32>,
+    pub mr_timer_start_time: u32,
+    pub mr_timer_interval: u32,
+    pub mr_c_function_load: GuestFunction,
+    pub mr_event_function: GuestFunction,
+    pub mr_timer_function: GuestFunction,
+    pub mr_stop_function: GuestFunction,
+    pub mr_pause_app_function: GuestFunction,
+    pub mr_resume_app_function: GuestFunction,
+    pub mr_sound_on: GuestVar<i8>,
+    pub mr_shake_on: GuestVar<i8>,
+    pub bi: GuestVar<u32>,
+    pub mr_sms_return_flag: GuestVar<u32>,
+    pub mr_sms_return_val: GuestVar<u32>,
+    pub sysinfo: SysInfo,
+    pub pack_filename: MutPtr<u8>,
+    pub start_filename: MutPtr<u8>,
+    pub old_pack_filename: MutPtr<u8>,
+    pub old_start_filename: MutPtr<u8>,
+    pub start_file_parameter: MutPtr<u8>,
+    pub entry: MutPtr<u8>,
+    pub app_info: GuestVar<MrAppInfo>,
+    pub heap: MrHeap,
+    pub mr_m0_files: MutPtr<u32>,
+    pub vm_state: GuestVar<u32>,
+    pub mr_timer_p: GuestVar<ConstPtr<u8>>,
+    pub mr_timer_run_without_pause: GuestVar<u32>,
+    pub mr_c_internal_table: MutPtr<u32>,
+    pub mr_c_port_table: MutPtr<u32>,
+    pub mr_screen_buf: GuestVar<MutPtr<u16>>,
+    /// Platform-owned screen buffer allocated in guest linear memory outside `MrHeap`
+    /// (`LG_mem_base..LG_mem_end`), matching real MTK/Spreadtrum `MR_MALLOC_EX` VRAM.
+    pub screen_buf_alloc: Option<(MutPtr<u16>, u32)>,
+    pub mr_screen_w: GuestVar<i32>,
+    pub mr_screen_h: GuestVar<i32>,
+    pub mr_screen_bit: GuestVar<i32>,
+    pub dsm_word_info: GuestVar<i32>,
+    pub dsm_switch_path_buf: MutPtr<u8>,
+    pub dsm_disk_info: GuestVar<DsmDiskInfo>,
+    pub mr_bitmap: MutPtr<MrBitmap>,
+    pub mr_tile: MutPtr<MrTile>,
+    pub mr_map: MutPtr<MutPtr<i16>>,
+    pub mr_sound: MutPtr<MrSound>,
+    pub mr_sprite: MutPtr<MrSprite>,
+    pub mr_ram_file: GuestVar<MutPtr<u8>>,
+    pub mr_ram_file_len: GuestVar<i32>,
+    pub mr_sms_cfg_buf: MutPtr<u8>,
+    pub mr_exit_cb: GuestVar<u32>,
+    pub mr_exit_cb_data: GuestVar<i32>,
+    pub mr_updcrc: crc32fast::Hasher,
+    pub network: network::State,
+}
+
+pub(crate) const MR_FILE_MAX_LEN: GuestUSize = 128;
+const MR_M0_FILES: GuestUSize = 8;
+const MR_SMS_CFG_BUF_LEN: GuestUSize = 120 * 36;
+
+pub struct SysInfo {
+    pub screen_width: i32,
+    pub screen_height: i32,
+    pub screen_bits: i32,
+}
+
+impl State {
+    pub fn new(mem: &mut Memory, screen_size: (u32, u32)) -> State {
+        let heap = MrHeap::new(mem);
+        let pack_filename = alloc_array(mem, MR_FILE_MAX_LEN);
+        let start_filename = alloc_array(mem, MR_FILE_MAX_LEN);
+        let old_pack_filename = alloc_array(mem, MR_FILE_MAX_LEN);
+        let old_start_filename = alloc_array(mem, MR_FILE_MAX_LEN);
+        let start_file_parameter = alloc_array(mem, MR_FILE_MAX_LEN);
+        let entry = alloc_array(mem, MR_FILE_MAX_LEN);
+
+        let mr_m0_files = alloc_array(mem, MR_M0_FILES);
+        let vm_state = GuestVar::new(mem, 0u32);
+        let mr_state = GuestVar::new(mem, MrRunState::Idle as u32);
+        let bi = GuestVar::new(mem, 0u32);
+        let mr_timer_p = GuestVar::new(mem, ConstPtr::<u8>::null());
+        let mr_timer_state = GuestVar::new(mem, MrTimerState::Idle as u32);
+        let mr_timer_start_time = 0;
+        let mr_timer_interval = 0;
+        let mr_timer_run_without_pause = GuestVar::new(mem, 0u32);
+        let mr_sound_on = GuestVar::new(mem, 1i8);
+        let mr_shake_on = GuestVar::new(mem, 1i8);
+        let mr_sms_return_flag = GuestVar::new(mem, 0u32);
+        let mr_sms_return_val = GuestVar::new(mem, 0u32);
+        let sysinfo = SysInfo {
+            screen_width: screen_size.0 as i32,
+            screen_height: screen_size.1 as i32,
+            screen_bits: 16,
+        };
+        let mr_screen_buf = GuestVar::new(mem, MutPtr::<u16>::null());
+        let mr_screen_w = GuestVar::new(mem, sysinfo.screen_width as i32);
+        let mr_screen_h = GuestVar::new(mem, sysinfo.screen_height as i32);
+        let mr_screen_bit = GuestVar::new(mem, sysinfo.screen_bits as i32);
+        let dsm_word_info = GuestVar::new(mem, 0x1008_1010i32);
+        let dsm_switch_path_buf =
+            alloc_array(mem, (dsm::DSM_MAX_FILE_LEN + 10).try_into().unwrap());
+        let dsm_disk_info = GuestVar::new(mem, DsmDiskInfo::default());
+        let mr_bitmap = alloc_array(mem, BITMAPMAX + 1);
+        let mr_tile = alloc_array(mem, TILEMAX);
+        let mr_map = alloc_array(mem, TILEMAX);
+        let mr_sound = alloc_array(mem, SOUNDMAX);
+        let mr_sprite = alloc_array(mem, SPRITEMAX);
+        let mr_ram_file = GuestVar::new(mem, MutPtr::<u8>::null());
+        let mr_ram_file_len = GuestVar::new(mem, 0i32);
+        let mr_sms_cfg_buf = alloc_array(mem, MR_SMS_CFG_BUF_LEN);
+        let mr_exit_cb = GuestVar::new(mem, 0u32);
+        let mr_exit_cb_data = GuestVar::new(mem, 0i32);
+        let mr_updcrc = crc32fast::Hasher::new();
+        let network = network::State::new();
+
+        let mr_c_function_p = MutVoidPtr::null();
+        let mr_c_function_p_len = 0;
+        let mr_c_function = GuestFunction::from_addr_with_thumb_bit(0);
+        let mr_c_function_load = GuestFunction::from_addr_with_thumb_bit(0);
+        let mr_event_function = GuestFunction::from_addr_with_thumb_bit(0);
+        let mr_timer_function = GuestFunction::from_addr_with_thumb_bit(0);
+        let mr_stop_function = GuestFunction::from_addr_with_thumb_bit(0);
+        let mr_pause_app_function = GuestFunction::from_addr_with_thumb_bit(0);
+        let mr_resume_app_function = GuestFunction::from_addr_with_thumb_bit(0);
+        let app_info = GuestVar::new(mem, MrAppInfo::default());
+
+        let mr_c_internal_table = write_u32_table(
+            mem,
+            &[
+                mr_m0_files.to_bits(),
+                vm_state.to_bits(),
+                mr_state.to_bits(),
+                bi.to_bits(),
+                mr_timer_p.to_bits(),
+                mr_timer_state.to_bits(),
+                mr_timer_run_without_pause.to_bits(),
+            ],
+        );
+        let mr_c_port_table = write_u32_table(mem, &[0, 0, 0, 0]);
+
+        Self {
+            mr_c_function_p,
+            mr_c_function_p_len,
+            mr_c_function,
+            mr_state,
+            mr_timer_state,
+            mr_timer_start_time,
+            mr_timer_interval,
+            mr_c_function_load,
+            mr_event_function,
+            mr_timer_function,
+            mr_stop_function,
+            mr_pause_app_function,
+            mr_resume_app_function,
+            mr_sound_on,
+            mr_shake_on,
+            bi,
+            mr_sms_return_flag,
+            mr_sms_return_val,
+            sysinfo,
+            pack_filename,
+            start_filename,
+            old_pack_filename,
+            old_start_filename,
+            start_file_parameter,
+            entry,
+            app_info,
+            heap,
+            mr_m0_files,
+            vm_state,
+            mr_timer_p,
+            mr_timer_run_without_pause,
+            mr_c_internal_table,
+            mr_c_port_table,
+            mr_screen_buf,
+            screen_buf_alloc: None,
+            mr_screen_w,
+            mr_screen_h,
+            mr_screen_bit,
+            dsm_word_info,
+            dsm_switch_path_buf,
+            dsm_disk_info,
+            mr_bitmap,
+            mr_tile,
+            mr_map,
+            mr_sound,
+            mr_sprite,
+            mr_ram_file,
+            mr_ram_file_len,
+            mr_sms_cfg_buf,
+            mr_exit_cb,
+            mr_exit_cb_data,
+            mr_updcrc,
+            network,
+        }
+    }
+}
+
+fn alloc_array<T>(mem: &mut Memory, len: GuestUSize) -> MutPtr<T> {
+    mem.calloc(len * guest_size_of::<T>()).cast()
+}
+
+fn write_u32_table(mem: &mut Memory, values: &[u32]) -> MutPtr<u32> {
+    let table = alloc_array(mem, values.len().try_into().unwrap());
+    for (index, value) in values.iter().copied().enumerate() {
+        mem.write(table + index.try_into().unwrap(), value);
+    }
+    table
+}
+
+pub(crate) fn reset_resource_tables(env: &mut Environment) {
+    env.mythroad.media.reset();
+    let state = &env.mythroad.state;
+    let screen_buf = state.mr_screen_buf.get(&env.mem);
+    let screen_buf_type = u32::from(state.screen_buf_alloc.is_some());
+    let screen_w = state.mr_screen_w.get(&env.mem);
+    let screen_h = state.mr_screen_h.get(&env.mem);
+    let screen_buf_len = (screen_w.max(0) as u32)
+        .saturating_mul(screen_h.max(0) as u32)
+        .saturating_mul(std::mem::size_of::<u16>() as u32);
+    let mr_bitmap = state.mr_bitmap;
+    let mr_sound = state.mr_sound;
+    let mr_sprite = state.mr_sprite;
+    let mr_tile = state.mr_tile;
+    let mr_map = state.mr_map;
+
+    libc::string::memset(
+        env,
+        mr_bitmap.cast(),
+        0,
+        guest_size_of::<MrBitmap>() * BITMAPMAX,
+    );
+    libc::string::memset(
+        env,
+        mr_sound.cast(),
+        0,
+        guest_size_of::<MrSound>() * SOUNDMAX,
+    );
+    libc::string::memset(
+        env,
+        mr_sprite.cast(),
+        0,
+        guest_size_of::<MrSprite>() * SPRITEMAX,
+    );
+    libc::string::memset(env, mr_tile.cast(), 0, guest_size_of::<MrTile>() * TILEMAX);
+    libc::string::memset(
+        env,
+        mr_map.cast(),
+        0,
+        guest_size_of::<MutPtr<i16>>() * TILEMAX,
+    );
+
+    for i in 0..TILEMAX {
+        env.mem.write(
+            mr_tile + i,
+            MrTile {
+                x1: 0,
+                y1: 0,
+                x2: screen_w as i16,
+                y2: screen_h as i16,
+                ..MrTile::default()
+            },
+        );
+    }
+
+    env.mem.write(
+        mr_bitmap + BITMAPMAX,
+        MrBitmap {
+            w: screen_w as u16,
+            h: screen_h as u16,
+            buflen: screen_buf_len,
+            type_: screen_buf_type,
+            p: screen_buf,
+        },
+    );
+}
+
+pub(crate) fn mr_malloc(env: &mut Environment, len: u32) -> MutVoidPtr {
+    log_dbg!("Mythroad: mr_malloc(len={len})");
+
+    let ptr = env.mythroad.state.heap.malloc(&mut env.mem, len);
+    if !ptr.is_null() && len > 0 {
+        env.mem.note_write(ptr.to_bits(), len);
+    }
+    ptr
+}
+
+pub(crate) fn mr_free(env: &mut Environment, p: MutVoidPtr, len: u32) {
+    log_dbg!("Mythroad: mr_free(p={:#x}, len={len})", p.to_bits());
+    if p.is_null() {
+        return;
+    }
+    // Some MRP titles (e.g. CF火线神枪 first-run resource unpacker) borrow
+    // `mr_screenBuf` as a temporary unpack buffer and then call `mr_free` on it
+    // without mounting it into `LG_mem_base..LG_mem_end`. Ignore unmounted frees
+    // cleanly, while allowing SkyEngine (`exRam:T1Buf`) titles that explicitly
+    // extend `LG_mem_end` over `mr_screenBuf` to free mounted sub-blocks normally.
+    if let Some((sb, sb_len)) = env.mythroad.state.screen_buf_alloc {
+        let addr = p.to_bits();
+        let sb_base = sb.to_bits();
+        if addr >= sb_base && addr < sb_base.saturating_add(sb_len) {
+            let heap_base = env.mythroad.state.heap.mem_base.get(&env.mem).to_bits();
+            let heap_end = env.mythroad.state.heap.mem_end.get(&env.mem).to_bits();
+            if !(heap_end > heap_base && addr >= heap_base && addr < heap_end) {
+                log_dbg!("Mythroad: ignoring mr_free on unmounted platform screen buffer {addr:#x}");
+                return;
+            }
+        }
+    }
+    if len > 0 {
+        env.cpu.invalidate_if_code(&mut env.mem, p.to_bits(), len);
+    }
+    env.mythroad.state.heap.free(&mut env.mem, p, len);
+}
+
+pub(crate) fn mr_realloc(
+    env: &mut Environment,
+    p: MutVoidPtr,
+    oldlen: u32,
+    len: u32,
+) -> MutVoidPtr {
+    log_dbg!(
+        "Mythroad: mr_realloc(p={:#x}, oldlen={oldlen:#x}, len={len:#x})",
+        p.to_bits()
+    );
+    let minsize = if oldlen > len { len } else { oldlen };
+    if p.is_null() {
+        return mr_malloc(env, len);
+    }
+    if len == 0 {
+        mr_free(env, p, oldlen);
+        return MutVoidPtr::null();
+    }
+    let addr = mr_malloc(env, len);
+    if addr.is_null() {
+        return MutVoidPtr::null();
+    }
+    libc::string::memmove(env, addr, p.cast_const(), minsize);
+    mr_free(env, p, oldlen);
+    addr
+}
+
+// Check in guest-width arithmetic, before any host usize conversion. A bad
+// guest copy must terminate explicitly: Vita uses panic=abort.
+fn validate_memory_copy(
+    env: &mut Environment,
+    operation: &str,
+    dst: MutVoidPtr,
+    src: ConstVoidPtr,
+    n: u32,
+) -> CallResult<()> {
+    let valid_range = |base: u32| {
+        base.checked_add(n)
+            .is_some_and(|end| end <= crate::mem::LINEAR_MEMORY_SIZE)
+    };
+    if valid_range(src.to_bits()) && valid_range(dst.to_bits()) {
+        return Ok(());
+    }
+    let message = format!(
+        "Mythroad: {operation} invalid guest memory range: dst={:#010x}, src={:#010x}, n={:#010x}, pc={:#010x}, lr={:#010x}",
+        dst.to_bits(), src.to_bits(), n,
+        env.cpu.reg(crate::cpu::Cpu::PC), env.cpu.reg(crate::cpu::Cpu::LR),
+    );
+    log!("{message}");
+    #[cfg(feature = "embedded")]
+    env.record_runtime_error(message);
+    Err(crate::abi::ExecutionEnd::Failed)
+}
+
+#[cfg(all(test, feature = "embedded"))]
+#[path = "mythroad/memory_tests.rs"]
+mod memory_tests;
+
+fn mr_memcpy(env: &mut Environment, dst: MutVoidPtr, src: ConstVoidPtr, n: u32) -> CallResult<MutVoidPtr> {
+    log_dbg!(
+        "Mythroad: mr_memcpy(dst={:#x}, src={:#x}, n={n})",
+        dst.to_bits(),
+        src.to_bits()
+    );
+
+    validate_memory_copy(env, "mr_memcpy", dst, src, n)?;
+    let result = libc::string::memcpy(env, dst, src, n);
+    env.cpu.notify_memory_write(&mut env.mem, dst.to_bits(), n);
+    Ok(result)
+}
+
+fn mr_memmove(env: &mut Environment, dst: MutVoidPtr, src: ConstVoidPtr, n: u32) -> CallResult<MutVoidPtr> {
+    log_dbg!(
+        "Mythroad: mr_memmove(dst={:#x}, src={:#x}, n={n})",
+        dst.to_bits(),
+        src.to_bits()
+    );
+
+    validate_memory_copy(env, "mr_memmove", dst, src, n)?;
+    let result = libc::string::memmove(env, dst, src, n);
+    env.cpu.notify_memory_write(&mut env.mem, dst.to_bits(), n);
+    Ok(result)
+}
+
+fn mr_strcpy(env: &mut Environment, dst: MutPtr<u8>, src: ConstPtr<u8>) -> MutPtr<u8> {
+    log_dbg!(
+        "Mythroad: mr_strcpy(dst={:#x}, src={:#x})",
+        dst.to_bits(),
+        src.to_bits()
+    );
+
+    libc::string::strcpy(env, dst, src)
+}
+
+fn mr_strncpy(env: &mut Environment, dst: MutPtr<u8>, src: ConstPtr<u8>, n: u32) -> MutPtr<u8> {
+    log_dbg!(
+        "Mythroad: mr_strncpy(dst={:#x}, src={:#x}, n={n})",
+        dst.to_bits(),
+        src.to_bits()
+    );
+
+    libc::string::strncpy(env, dst, src, n)
+}
+
+fn mr_strcat(env: &mut Environment, dst: MutPtr<u8>, src: ConstPtr<u8>) -> MutPtr<u8> {
+    log_dbg!(
+        "Mythroad: mr_strcat(dst={:#x}, src={:#x})",
+        dst.to_bits(),
+        src.to_bits()
+    );
+
+    libc::string::strcat(env, dst, src)
+}
+
+fn mr_strncat(env: &mut Environment, dst: MutPtr<u8>, src: ConstPtr<u8>, n: u32) -> MutPtr<u8> {
+    log_dbg!(
+        "Mythroad: mr_strncat(dst={:#x}, src={:#x}, n={n})",
+        dst.to_bits(),
+        src.to_bits()
+    );
+
+    libc::string::strncat(env, dst, src, n)
+}
+
+fn mr_memcmp(env: &mut Environment, s1: ConstVoidPtr, s2: ConstVoidPtr, n: u32) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_memcmp(s1={:#x}, s2={:#x}, n={n})",
+        s1.to_bits(),
+        s2.to_bits()
+    );
+
+    libc::string::memcmp(env, s1, s2, n)
+}
+
+fn mr_strcmp(env: &mut Environment, s1: ConstPtr<u8>, s2: ConstPtr<u8>) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_strcmp(s1={:#x}, s2={:#x})",
+        s1.to_bits(),
+        s2.to_bits()
+    );
+
+    libc::string::strcmp(env, s1, s2)
+}
+
+fn mr_strncmp(env: &mut Environment, s1: ConstPtr<u8>, s2: ConstPtr<u8>, n: u32) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_strncmp(s1={:#x}, s2={:#x}, n={n})",
+        s1.to_bits(),
+        s2.to_bits()
+    );
+
+    libc::string::strncmp(env, s1, s2, n)
+}
+
+fn mr_strcoll(env: &mut Environment, s1: ConstPtr<u8>, s2: ConstPtr<u8>) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_strcoll(s1={:#x}, s2={:#x})",
+        s1.to_bits(),
+        s2.to_bits()
+    );
+
+    libc::string::strcoll(env, s1, s2)
+}
+
+fn mr_memchr(env: &mut Environment, s: ConstVoidPtr, ch: u32, n: u32) -> ConstVoidPtr {
+    log_dbg!(
+        "Mythroad: mr_memchr(s={:#x}, ch={ch:#x}, n={n})",
+        s.to_bits()
+    );
+
+    libc::string::memchr(env, s, ch, n)
+}
+
+fn mr_memset(env: &mut Environment, dst: MutVoidPtr, ch: u32, n: u32) -> MutVoidPtr {
+    log_dbg!(
+        "Mythroad: mr_memset(s={:#x}, ch={ch}, n={n})",
+        dst.to_bits()
+    );
+    if n == 0 {
+        return dst;
+    }
+    let dst_bits = dst.to_bits();
+    if dst.is_null()
+        || dst_bits
+            .checked_add(n)
+            .is_none_or(|end| end > crate::mem::LINEAR_MEMORY_SIZE)
+    {
+        log!(
+            "Warning: mr_memset out-of-bounds write ignored (dst={dst_bits:#x}, n={n:#x})"
+        );
+        return dst;
+    }
+    libc::string::memset(env, dst, ch as i32, n)
+}
+
+pub(crate) fn mr_strlen(env: &mut Environment, str: ConstPtr<u8>) -> u32 {
+    log_dbg!("Mythroad: mr_strlen(str={:#x})", str.to_bits());
+
+    libc::string::strlen(env, str)
+}
+
+fn mr_strstr(env: &mut Environment, haystack: ConstPtr<u8>, needle: ConstPtr<u8>) -> ConstPtr<u8> {
+    log_dbg!(
+        "Mythroad: mr_strstr(haystack={:#x}, needle={:#x})",
+        haystack.to_bits(),
+        needle.to_bits()
+    );
+
+    libc::string::strstr(env, haystack, needle)
+}
+
+fn mr_sprintf(env: &mut Environment, buf: MutPtr<u8>, fmt: ConstPtr<u8>, args: DotDotDot) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_sprintf(buf={:#x}, fmt={:#x})",
+        buf.to_bits(),
+        fmt.to_bits()
+    );
+
+    libc::stdio::printf::sprintf(env, buf, fmt, args)
+}
+
+fn mr_atoi(env: &mut Environment, s: ConstPtr<u8>) -> i32 {
+    log_dbg!("Mythroad: mr_atoi(s={:#x})", s.to_bits());
+
+    libc::stdlib::atoi(env, s)
+}
+
+fn mr_strtoul(
+    env: &mut Environment,
+    nptr: ConstPtr<u8>,
+    endptr: MutPtr<MutPtr<u8>>,
+    base: i32,
+) -> u32 {
+    log_dbg!(
+        "Mythroad: mr_strtoul(nptr={:#x}, endptr={:#x}, base={base})",
+        nptr.to_bits(),
+        endptr.to_bits()
+    );
+
+    libc::stdlib::strtoul(env, nptr, endptr, base)
+}
+
+fn mr_rand(env: &mut Environment) -> i32 {
+    log_dbg!("Mythroad: mr_rand()");
+    libc::stdlib::rand(env)
+}
+
+pub(crate) fn mr_stop(env: &mut Environment) -> CallResult<i32> {
+    Ok({
+        log_dbg!("Mythroad: mr_stop()?");
+
+        let stop_function = env.mythroad.state.mr_stop_function;
+        if stop_function.addr_without_thumb_bit() != 0 {
+            let status: i32 = stop_function.call_from_host(env, ())?;
+            env.mythroad.state.mr_stop_function = GuestFunction::from_addr_with_thumb_bit(0);
+            if status != MrResult::Ignored as i32 {
+                return Ok(status);
+            }
+        }
+
+        mr_stop_ex(env, 1)?
+    })
+}
+
+fn mr_stop_ex(env: &mut Environment, freemem: i16) -> CallResult<i32> {
+    Ok({
+        log_dbg!("Mythroad: mr_stop_ex(freemem={freemem})?");
+
+        clear_editbox(env);
+
+        let mr_state = env.mythroad.state.mr_state.get(&env.mem);
+        if mr_state == MrRunState::Idle as u32 {
+            return Ok(MrResult::Ignored as i32);
+        }
+
+        if mr_state == MrRunState::Run as u32 || mr_state == MrRunState::Pause as u32 {
+            let event_function = env.mythroad.state.mr_event_function;
+            let mut event_status = MrResult::Ignored as i32;
+            if event_function.addr_without_thumb_bit() != 0 {
+                event_status = event_function.call_from_host(env, (MR_EXIT_EVENT, 0i32, 0i32))?;
+            }
+
+            if event_status == MrResult::Ignored as i32 {
+                if env.options.runtime_mode == crate::options::RuntimeMode::Mini {
+                    if env.mythroad.state.mr_c_function.addr_without_thumb_bit() != 0 {
+                        let event_ptr: MutPtr<MrEvent> =
+                            env.mem.alloc(guest_size_of::<MrEvent>()).cast();
+                        env.mem.write(event_ptr, MrEvent::new(MR_EXIT_EVENT, 0, 0));
+                        dsm::mr_test_com_c(
+                            env,
+                            801,
+                            event_ptr.cast_void(),
+                            guest_size_of::<MrEvent>(),
+                            1,
+                        )?;
+                        env.mem.free(event_ptr.cast_void());
+                    }
+                } else {
+                    #[cfg(feature = "lua")]
+                    crate::lua::call_global(env, b"dealevent", (MR_EXIT_EVENT,));
+                }
+            }
+        }
+
+        env.mythroad
+            .state
+            .mr_state
+            .set(&mut env.mem, MrRunState::Idle as u32);
+        env.mythroad
+            .state
+            .mr_timer_state
+            .set(&mut env.mem, MrTimerState::Idle as u32);
+        env.mythroad
+            .state
+            .mr_timer_run_without_pause
+            .set(&mut env.mem, 0);
+        env.mythroad.state.mr_timer_interval = 0;
+        env.mythroad.state.mr_timer_start_time = dsm::mr_get_time(env);
+
+        #[cfg(feature = "lua")]
+        crate::lua::shutdown(env);
+        env.mythroad.media.reset();
+
+        if freemem != 0 {
+            if let Some((ptr, _)) = env.mythroad.state.screen_buf_alloc.take() {
+                env.mem.free(ptr.cast_void());
+            }
+            env.mythroad
+                .state
+                .mr_screen_buf
+                .set(&mut env.mem, MutPtr::<u16>::null());
+            env.mythroad.state.heap.destroy(&mut env.mem);
+        }
+
+        MrResult::Success as i32
+    })
+}
+
+fn mr_c_function_new(env: &mut Environment, func: GuestFunction, len: u32) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_c_function_new(func={:#010x}, len={len})",
+        func.addr_with_thumb_bit()
+    );
+
+    if !env.mythroad.state.mr_c_function_p.is_null() {
+        mr_free(
+            env,
+            env.mythroad.state.mr_c_function_p,
+            env.mythroad.state.mr_c_function_p_len,
+        );
+    }
+
+    let addr = mr_malloc(env, len);
+
+    if addr.is_null() {
+        env.mythroad
+            .state
+            .mr_state
+            .set(&mut env.mem, MrRunState::Error as u32);
+        return MrResult::Failed as i32;
+    }
+
+    env.mem.bytes_at_mut(addr.cast(), len).fill(0);
+
+    env.mythroad.state.mr_c_function_p = addr;
+    env.mythroad.state.mr_c_function_p_len = len;
+    env.mythroad.state.mr_c_function = func;
+
+    env.mem.write(
+        Ptr::from_bits(
+            env.mythroad
+                .state
+                .mr_c_function_load
+                .addr_without_thumb_bit()
+                - 4,
+        ),
+        addr.to_bits(),
+    );
+
+    MrResult::Success as i32
+}
+
+fn mr_printf(env: &mut Environment, format: ConstPtr<u8>, args: DotDotDot) -> i32 {
+    log_dbg!("Mythroad: mr_printf(format={:#x})", format.to_bits());
+
+    #[cfg(target_os = "vita")]
+    {
+        // Mythroad's `mr_printf` is void-return debug output; on PS Vita stdout is
+        // invisible on hardware and triggers synchronous TTY writes + GBK decoding
+        // when games spam `cfunction.ext` allocator warnings on hot paths.
+        let _ = (env, format, args);
+        0
+    }
+
+    #[cfg(not(target_os = "vita"))]
+    {
+        let len = libc::stdio::printf::printf(env, format, args);
+        if std::io::Write::write_all(&mut std::io::stdout(), b"\n").is_err() {
+            return -1;
+        }
+        len
+    }
+}
+
+fn mr_mem_get(env: &mut Environment, mem_base: MutPtr<MutPtr<u8>>, mem_len: MutPtr<u32>) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_mem_get(mem_base={:#x}, mem_len={:#x})",
+        mem_base.to_bits(),
+        mem_len.to_bits()
+    );
+
+    if mem_base.is_null() || mem_len.is_null() {
+        return MrResult::Failed as i32;
+    }
+
+    let heap_len = env.configured_heap_len();
+    let Some((base, len)) = env.mythroad.state.heap.create_with_len(&mut env.mem, heap_len) else {
+        env.mem.write(mem_base, MutPtr::<u8>::null());
+        env.mem.write(mem_len, 0);
+        return MrResult::Failed as i32;
+    };
+
+    env.mem.write(mem_base, MutPtr::from_bits(base));
+    env.mem.write(mem_len, len);
+
+    MrResult::Success as i32
+}
+
+fn mr_mem_free(env: &mut Environment, mem: MutPtr<u8>, len: u32) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_mem_free(mem={:#x}, len={len:#x})",
+        mem.to_bits()
+    );
+
+    env.mythroad.state.heap.destroy(&mut env.mem);
+
+    MrResult::Success as i32
+}
+
+pub(crate) fn mr_timer_start(env: &mut Environment, interval: u16) -> i32 {
+    log_dbg!("Mythroad: mr_timerStart(t={interval})");
+
+    env.mythroad.state.mr_timer_start_time = env.sync_guest_time_millis();
+    env.mythroad.state.mr_timer_interval = interval.into();
+    env.mythroad
+        .state
+        .mr_timer_state
+        .set(&mut env.mem, MrTimerState::Running as u32);
+
+    MrResult::Success as i32
+}
+
+pub(crate) fn mr_timer_stop(env: &mut Environment) -> i32 {
+    log_dbg!("Mythroad: mr_timerStop()");
+
+    env.mythroad
+        .state
+        .mr_timer_state
+        .set(&mut env.mem, MrTimerState::Idle as u32);
+    env.mythroad.state.mr_timer_interval = 0;
+    env.mythroad.state.mr_timer_start_time = env.sync_guest_time_millis();
+
+    MrResult::Success as i32
+}
+
+fn mr_get_time(env: &mut Environment) -> u32 {
+    let time = dsm::mr_get_time(env);
+    log_dbg!("Mythroad: mr_getTime() -> {time}");
+
+    time
+}
+
+fn mr_get_datetime(env: &mut Environment, datetime: MutPtr<MrDatetime>) -> i32 {
+    log_dbg!("Mythroad: mr_getDatetime(datetime={datetime:?})");
+
+    if datetime.is_null() {
+        return MrResult::Failed as i32;
+    }
+
+    let now = Local::now();
+    env.mem.write(
+        datetime,
+        MrDatetime {
+            year: now.year() as u16,
+            month: now.month() as u8,
+            day: now.day() as u8,
+            hour: now.hour() as u8,
+            minute: now.minute() as u8,
+            second: now.second() as u8,
+        },
+    );
+
+    MrResult::Success as i32
+}
+
+fn mr_get_user_info(env: &mut Environment, user_info: MutPtr<MrUserInfo>) -> i32 {
+    log_dbg!("Mythroad: mr_getUserInfo(user_info={user_info:?})");
+    if user_info.is_null() {
+        return MrResult::Failed as i32;
+    }
+
+    libc::string::memset(env, user_info.cast_void(), 0, guest_size_of::<MrUserInfo>());
+
+    env.mem.write(user_info, MrUserInfo::default());
+
+    MrResult::Success as i32
+}
+
+fn mr_sleep(env: &mut Environment, ms: u32) -> CallResult<i32> {
+    log_dbg!("Mythroad: mr_sleep(ms={ms:#x})");
+    env.sleep(std::time::Duration::from_millis(ms.into()))?;
+    Ok(MrResult::Success as i32)
+}
+
+fn mr_plat(env: &mut Environment, code: u32, param: u32) -> i32 {
+    log_dbg!("Mythroad: mr_plat(code={code:#x}, param={param:#x})");
+
+    dsm::mr_plat(env, code, param)
+}
+
+fn mr_plat_ex(
+    env: &mut Environment,
+    code: u32,
+    input: ConstPtr<u8>,
+    input_len: u32,
+    output: MutPtr<MutPtr<u8>>,
+    output_len: MutPtr<i32>,
+    cb: MutVoidPtr,
+) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_platEx(code={code}, input={input:?}, input_len={input_len}, output={output:?}, output_len={output_len:?}, cb={cb:?})"
+    );
+
+    dsm::mr_plat_ex(env, code, input, input_len, output, output_len, cb)
+}
+
+fn mr_ferrno(_env: &mut Environment) -> i32 {
+    log_dbg!("Mythroad: mr_ferrno");
+    MrResult::Failed as i32
+}
+
+pub(crate) fn mr_exit(env: &mut Environment) -> i32 {
+    log_dbg!("Mythroad: mr_exit()");
+
+    clear_editbox(env);
+
+    let old_pack_filename = env.mythroad.state.old_pack_filename;
+    if env.mem.read(old_pack_filename) != 0 {
+        libc::string::memset(
+            env,
+            env.mythroad.state.pack_filename.cast_void(),
+            0,
+            MR_FILE_MAX_LEN,
+        );
+        libc::string::strncpy(
+            env,
+            env.mythroad.state.pack_filename,
+            old_pack_filename.cast_const(),
+            MR_FILE_MAX_LEN - 1,
+        );
+
+        libc::string::memset(
+            env,
+            env.mythroad.state.start_filename.cast_void(),
+            0,
+            MR_FILE_MAX_LEN,
+        );
+        libc::string::strncpy(
+            env,
+            env.mythroad.state.start_filename,
+            env.mythroad.state.old_start_filename.cast_const(),
+            MR_FILE_MAX_LEN - 1,
+        );
+
+        env.mythroad
+            .state
+            .mr_state
+            .set(&mut env.mem, MrRunState::Restart as u32);
+        mr_timer_start(env, 100);
+
+        return MrResult::Success as i32;
+    }
+
+    env.mythroad
+        .state
+        .mr_state
+        .set(&mut env.mem, MrRunState::Stop as u32);
+    env.mythroad
+        .state
+        .mr_timer_state
+        .set(&mut env.mem, MrTimerState::Idle as u32);
+    env.mythroad.state.mr_timer_interval = 0;
+
+    #[cfg(feature = "lua")]
+    crate::lua::shutdown(env);
+
+    MrResult::Success as i32
+}
+
+fn mr_start_shake(_env: &mut Environment, ms: i32) -> i32 {
+    log_dbg!("Mythroad: mr_startShake(ms={ms})");
+
+    match haptics::start(ms) {
+        Ok(()) => MrResult::Success as i32,
+        Err(err) => {
+            log!("Mythroad: mr_startShake failed: {err}");
+            MrResult::Failed as i32
+        }
+    }
+}
+
+fn mr_stop_shake(_env: &mut Environment) -> i32 {
+    log_dbg!("Mythroad: mr_stopShake()");
+
+    match haptics::stop() {
+        Ok(()) => MrResult::Success as i32,
+        Err(err) => {
+            log!("Mythroad: mr_stopShake failed: {err}");
+            MrResult::Failed as i32
+        }
+    }
+}
+
+pub(crate) fn mr_play_sound(
+    env: &mut Environment,
+    type_: i32,
+    data: ConstPtr<u8>,
+    data_len: u32,
+    loop_: i32,
+) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_playSound(type={type_}, data={:#x}, dataLen={data_len:#x}, loop={loop_})",
+        data.to_bits()
+    );
+
+    let Ok(sound_type) = audio::SoundType::try_from(type_) else {
+        log!("Mythroad: mr_playSound failed: unsupported sound type: {type_}");
+        return MrResult::Failed as i32;
+    };
+
+    if env.mythroad.media.media_volume == 0 {
+        return MrResult::Success as i32;
+    }
+
+    let sound_data = env.mem.bytes_at(data, data_len).to_vec();
+    let sound_type = dsm::detect_audio_buffer_type(sound_type, &sound_data);
+    match audio::play_sound(sound_type, &sound_data, loop_ != 0) {
+        Ok(()) => MrResult::Success as i32,
+        Err(err) => {
+            log!("Mythroad: mr_playSound failed: {err}");
+            MrResult::Failed as i32
+        }
+    }
+}
+
+pub(crate) fn mr_stop_sound(_env: &mut Environment, type_: i32) -> i32 {
+    log_dbg!("Mythroad: mr_stopSound(type={type_})");
+
+    let Ok(sound_type) = audio::SoundType::try_from(type_) else {
+        log!("Mythroad: mr_stopSound failed: unsupported sound type: {type_}");
+        return MrResult::Failed as i32;
+    };
+
+    match audio::stop_sound(sound_type) {
+        Ok(()) => MrResult::Success as i32,
+        Err(err) => {
+            log!("Mythroad: mr_stopSound failed: {err}");
+            MrResult::Failed as i32
+        }
+    }
+}
+
+fn mr_send_sms(
+    _env: &mut Environment,
+    number: ConstPtr<u8>,
+    content: ConstPtr<u8>,
+    flags: i32,
+) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_sendSms(number={:#x}, content={:#x}, flags={flags:#x})",
+        number.to_bits(),
+        content.to_bits()
+    );
+
+    MrResult::Success as i32
+}
+
+fn mr_call(_env: &mut Environment, number: ConstPtr<u8>) {
+    log_dbg!("Mythroad: mr_call(number={:#x})", number.to_bits());
+}
+
+fn mr_get_network_id(_env: &mut Environment) -> i32 {
+    log_dbg!("Mythroad: mr_getNetworkID() -> 0");
+
+    0
+}
+
+fn mr_connect_wap(_env: &mut Environment, wap: ConstPtr<u8>) {
+    log_dbg!("Mythroad: mr_connectWAP(wap={:#x})", wap.to_bits());
+}
+
+fn mr_menu_create(_env: &mut Environment, title: ConstPtr<u8>, num: i16) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_menuCreate(title={:#x}, num={num})",
+        title.to_bits()
+    );
+
+    MrResult::Failed as i32
+}
+
+fn mr_menu_set_item(_env: &mut Environment, menu: i32, text: ConstPtr<u8>, index: i32) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_menuSetItem(menu={menu}, text={:#x}, index={index})",
+        text.to_bits()
+    );
+
+    MrResult::Failed as i32
+}
+
+fn mr_menu_show(_env: &mut Environment, menu: i32) -> i32 {
+    log_dbg!("Mythroad: mr_menuShow(menu={menu})");
+
+    MrResult::Ignored as i32
+}
+
+fn mr_menu_set_focus(_env: &mut Environment, menu: i32, index: i32) -> i32 {
+    log_dbg!("Mythroad: mr_menuSetFocus(menu={menu}, index={index})");
+
+    MrResult::Ignored as i32
+}
+
+fn mr_menu_release(_env: &mut Environment, menu: i32) -> i32 {
+    log_dbg!("Mythroad: mr_menuRelease(menu={menu})");
+
+    MrResult::Ignored as i32
+}
+
+fn mr_menu_refresh(_env: &mut Environment, menu: i32) -> i32 {
+    log_dbg!("Mythroad: mr_menuRefresh(menu={menu})");
+
+    MrResult::Ignored as i32
+}
+
+fn mr_dialog_create(
+    _env: &mut Environment,
+    title: ConstPtr<u8>,
+    text: ConstPtr<u8>,
+    type_: i32,
+) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_dialogCreate(title={:#x}, text={:#x}, type={type_})",
+        title.to_bits(),
+        text.to_bits()
+    );
+
+    MrResult::Ignored as i32
+}
+
+fn mr_dialog_release(_env: &mut Environment, dialog: i32) -> i32 {
+    log_dbg!("Mythroad: mr_dialogRelease(dialog={dialog})");
+
+    MrResult::Ignored as i32
+}
+
+fn mr_dialog_refresh(
+    _env: &mut Environment,
+    dialog: i32,
+    title: ConstPtr<u8>,
+    text: ConstPtr<u8>,
+    type_: i32,
+) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_dialogRefresh(dialog={dialog}, title={:#x}, text={:#x}, type={type_})",
+        title.to_bits(),
+        text.to_bits()
+    );
+
+    MrResult::Ignored as i32
+}
+
+fn mr_text_create(
+    _env: &mut Environment,
+    title: ConstPtr<u8>,
+    text: ConstPtr<u8>,
+    type_: i32,
+) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_textCreate(title={:#x}, text={:#x}, type={type_})",
+        title.to_bits(),
+        text.to_bits()
+    );
+
+    MrResult::Ignored as i32
+}
+
+fn mr_text_release(_env: &mut Environment, text: i32) -> i32 {
+    log_dbg!("Mythroad: mr_textRelease(text={text})");
+
+    MrResult::Ignored as i32
+}
+
+fn mr_text_refresh(
+    _env: &mut Environment,
+    handle: i32,
+    title: ConstPtr<u8>,
+    text: ConstPtr<u8>,
+) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_textRefresh(handle={handle}, title={:#x}, text={:#x})",
+        title.to_bits(),
+        text.to_bits()
+    );
+
+    MrResult::Ignored as i32
+}
+
+fn mr_edit_create(
+    env: &mut Environment,
+    title: ConstPtr<u8>,
+    text: ConstPtr<u8>,
+    type_: i32,
+    max_size: i32,
+) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_editCreate(title={:#x}, text={:#x}, type={type_}, max_size={max_size})",
+        title.to_bits(),
+        text.to_bits()
+    );
+
+    clear_editbox(env);
+
+    let screen_w = env.mythroad.state.mr_screen_w.get(&env.mem);
+    let screen_h = env.mythroad.state.mr_screen_h.get(&env.mem);
+    if screen_w <= 0 || screen_h <= 0 {
+        return MrResult::Failed as i32;
+    }
+    let screen_len = (screen_w as u32)
+        .checked_mul(screen_h as u32)
+        .and_then(|pixels| pixels.checked_mul(guest_size_of::<u16>()))
+        .unwrap_or(0);
+    let screen_buf = env.mythroad.state.mr_screen_buf.get(&env.mem);
+    if screen_buf.is_null() || screen_len == 0 {
+        return MrResult::Failed as i32;
+    }
+
+    let max_units = if max_size <= 0 {
+        256
+    } else {
+        max_size.clamp(1, 65_535)
+    };
+    let edit_text_len = (max_units as u32 + 1) * guest_size_of::<u16>();
+    let edit_text: MutPtr<u8> = mr_malloc(env, edit_text_len).cast();
+    if edit_text.is_null() {
+        return MrResult::Failed as i32;
+    }
+
+    let title = read_guest_wstr(env, title);
+    let text = read_guest_wstr(env, text);
+    let background = env
+        .mem
+        .bytes_at(screen_buf.cast::<u8>().cast_const(), screen_len)
+        .to_vec();
+    let mut editbox = EditBox::new(
+        title,
+        text,
+        max_units,
+        screen_w as u32,
+        screen_h as u32,
+        background,
+    );
+    env.mythroad.edit_text = edit_text;
+    env.mythroad.edit_text_len = edit_text_len;
+    write_edit_text(env, editbox.text());
+    editbox.render(&mut env.mythroad.font, &env.fs);
+    env.window
+        .refresh(editbox.frame(), screen_w as u32, screen_h as u32);
+    let (x, y, width, height) = editbox.cursor_rect();
+    env.window.set_text_input_rect(x, y, width, height);
+    env.window.set_virtual_keypad_visible(false);
+    env.window.start_text_input();
+    env.mythroad.editbox = Some(editbox);
+    EDIT_HANDLE
+}
+
+fn mr_edit_release(env: &mut Environment, edit: i32) -> i32 {
+    log_dbg!("Mythroad: mr_editRelease(edit={edit})");
+
+    if edit != EDIT_HANDLE || env.mythroad.editbox.is_none() {
+        return MrResult::Failed as i32;
+    }
+
+    clear_editbox(env);
+    MrResult::Success as i32
+}
+
+fn mr_edit_get_text(env: &mut Environment, edit: i32) -> ConstPtr<u8> {
+    log_dbg!("Mythroad: mr_editGetText(edit={edit})");
+
+    if edit != EDIT_HANDLE || env.mythroad.editbox.is_none() {
+        Ptr::null()
+    } else {
+        env.mythroad.edit_text.cast_const()
+    }
+}
+
+fn read_guest_wstr(env: &Environment, ptr: ConstPtr<u8>) -> Vec<u16> {
+    if ptr.is_null() {
+        return Vec::new();
+    }
+    let len = env.mem.wstr_len_bytes_at(ptr);
+    env.mem
+        .bytes_at(ptr, len)
+        .chunks_exact(2)
+        .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+        .collect()
+}
+
+pub(crate) fn write_edit_text(env: &mut Environment, text: &[u16]) {
+    if env.mythroad.edit_text.is_null() || env.mythroad.edit_text_len < 2 {
+        return;
+    }
+    let capacity = (env.mythroad.edit_text_len / 2 - 1) as usize;
+    let units = &text[..text.len().min(capacity)];
+    let buffer = env
+        .mem
+        .bytes_at_mut(env.mythroad.edit_text, env.mythroad.edit_text_len);
+    buffer.fill(0);
+    for (output, unit) in buffer.chunks_exact_mut(2).zip(units.iter()) {
+        output.copy_from_slice(&unit.to_be_bytes());
+    }
+}
+
+fn clear_editbox(env: &mut Environment) {
+    env.window.stop_text_input();
+    if let Some(editbox) = env.mythroad.editbox.take() {
+        env.window.set_virtual_keypad_visible(true);
+        let (width, height) = editbox.size();
+        env.window.refresh(editbox.background(), width, height);
+    }
+    let edit_text = env.mythroad.edit_text;
+    let edit_text_len = env.mythroad.edit_text_len;
+    env.mythroad.edit_text = MutPtr::null();
+    env.mythroad.edit_text_len = 0;
+    if !edit_text.is_null() {
+        mr_free(env, edit_text.cast_void(), edit_text_len);
+    }
+}
+
+fn mr_win_create(_env: &mut Environment) -> i32 {
+    log_dbg!("Mythroad: mr_winCreate()");
+
+    MrResult::Ignored as i32
+}
+
+fn mr_win_release(_env: &mut Environment, win: i32) -> i32 {
+    log_dbg!("Mythroad: mr_winRelease(win={win})");
+
+    MrResult::Ignored as i32
+}
+
+fn mr_md5_init(env: &mut Environment, pms: MutPtr<Md5State>) {
+    log_dbg!("Mythroad: mr_md5_init(pms={:#x})", pms.to_bits());
+
+    md5::init(env, pms);
+}
+
+fn mr_md5_append(env: &mut Environment, pms: MutPtr<Md5State>, data: ConstPtr<u8>, nbytes: i32) {
+    log_dbg!(
+        "Mythroad: mr_md5_append(pms={:#x}, data={:#x}, nbytes={nbytes})",
+        pms.to_bits(),
+        data.to_bits()
+    );
+
+    md5::append(env, pms, data, nbytes);
+}
+
+fn mr_md5_finish(env: &mut Environment, pms: MutPtr<Md5State>, digest: MutPtr<u8>) {
+    log_dbg!(
+        "Mythroad: mr_md5_finish(pms={:#x}, digest={:#x})",
+        pms.to_bits(),
+        digest.to_bits()
+    );
+
+    md5::finish(env, pms, digest);
+}
+
+fn mr_load_sms_cfg(env: &mut Environment) -> i32 {
+    log_dbg!("Mythroad: _mr_load_sms_cfg()");
+
+    libc::string::memset(
+        env,
+        env.mythroad.state.mr_sms_cfg_buf.cast_void(),
+        0,
+        MR_SMS_CFG_BUF_LEN,
+    );
+
+    MrResult::Success as i32
+}
+
+fn mr_save_sms_cfg(_env: &mut Environment, f: i32) -> i32 {
+    log_dbg!("Mythroad: _mr_save_sms_cfg(f={f})");
+
+    MrResult::Success as i32
+}
+
+#[inline]
+fn make_plat_version(plat: u32, ver: u32, card: u32, r#impl: u32, brun: u32) -> u32 {
+    100_000_000 + (plat * 1_000_000) + (ver * 10_000) + (card * 1_000) + (r#impl * 10) + brun
+}
+
+fn mr_wstrlen(env: &mut Environment, str: ConstPtr<u8>) -> i32 {
+    log_dbg!("Mythroad: mr_wstrlen(str={:#x})", str.to_bits());
+
+    env.mem.wstr_len_bytes_at(str) as i32
+}
+
+fn mr_register_app(env: &mut Environment, p: MutPtr<u8>, len: i32, index: i32) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_registerAPP(p={:#x}, len={len}, index={index})",
+        p.to_bits()
+    );
+
+    if !env.mythroad.register_app(&mut env.mem, index, p) {
+        log_dbg!("Mythroad: mr_registerAPP failed");
+        return MrResult::Failed as i32;
+    }
+
+    MrResult::Success as i32
+}
+
+fn mr_test_com(env: &mut Environment, l: u32, input0: u32, input1: u32) -> i32 {
+    log_dbg!("Mythroad: _mr_TestCom(L={l}, input0={input0}, input1={input1})");
+    dsm::test_com(env, l, input0, input1)
+}
+
+fn mr_test_com1(env: &mut Environment, l: u32, input0: u32, input1: MutPtr<u8>, len: u32) -> CallResult<i32> {
+    Ok({
+        log_dbg!(
+            "Mythroad: _mr_TestCom1(L={l:#x}, input0={input0:#x}, input1={:#x}, len={len})",
+            input1.to_bits()
+        );
+        dsm::test_com1(env, l, input0, input1, len)?
+    })
+}
+
+fn mr_c2u(
+    env: &mut Environment,
+    cp: ConstPtr<u8>,
+    err: MutPtr<i32>,
+    size: MutPtr<i32>,
+) -> MutPtr<u16> {
+    log_dbg!(
+        "Mythroad: mr_c2u(cp={:#x}, err={:#x}, size={:#x})",
+        cp.to_bits(),
+        err.to_bits(),
+        size.to_bits()
+    );
+
+    encoding::mr_c2u(env, cp, err, size)
+}
+
+fn mr_div(_env: &mut Environment, a: i32, b: i32) -> i32 {
+    log_dbg!("Mythroad: _mr_div(a={a}, b={b})");
+    if b == 0 {
+        log!("Warning: _mr_div divide by zero (a={a})");
+        return 0;
+    }
+    a.wrapping_div(b)
+}
+
+fn mr_mod(_env: &mut Environment, a: i32, b: i32) -> i32 {
+    log_dbg!("Mythroad: _mr_mod(a={a}, b={b})");
+    if b == 0 {
+        log!("Warning: _mr_mod divide by zero (a={a})");
+        return 0;
+    }
+    a.wrapping_rem(b)
+}
+
+fn mr_updcrc(env: &mut Environment, s: ConstPtr<u8>, n: u32) -> u32 {
+    log_dbg!("Mythroad: mr_updcrc(s={:#x}, n={n})", s.to_bits());
+
+    if s.is_null() {
+        env.mythroad.state.mr_updcrc = crc32fast::Hasher::new();
+    } else if n != 0 {
+        let bytes = env.mem.bytes_at(s, n);
+        env.mythroad.state.mr_updcrc.update(bytes);
+    }
+
+    env.mythroad.state.mr_updcrc.clone().finalize()
+}
+
+fn mr_unzip(
+    env: &mut Environment,
+    input_buf: ConstPtr<u8>,
+    input_len: i32,
+    output_buf: MutPtr<MutPtr<u8>>,
+    outputlen: MutPtr<i32>,
+) -> i32 {
+    log_dbg!(
+        "Mythroad: mr_unzip(inputbuf={:#x}, inputlen={input_len}, outputbuf={:#x}, outputlen={:#x})",
+        input_buf.to_bits(),
+        output_buf.to_bits(),
+        outputlen.to_bits()
+    );
+
+    if input_buf.is_null() || input_len <= 0 || output_buf.is_null() || outputlen.is_null() {
+        return MrResult::Failed as i32;
+    }
+
+    let output = match gzip::ungzip(env.mem.bytes_at(input_buf, input_len as u32)) {
+        Ok(output) => output,
+        Err(err) => {
+            log_dbg!("Mythroad: mr_unzip failed: {err}");
+            return MrResult::Failed as i32;
+        }
+    };
+    let output_len: u32 = output
+        .len()
+        .try_into()
+        .expect("gzip output size is limited");
+
+    let output_ptr: MutPtr<u8> = mr_malloc(env, output_len).cast();
+    env.mem.write(output_buf, output_ptr);
+    if output_ptr.is_null() {
+        env.mem.write(outputlen, 0i32);
+        return MrResult::Failed as i32;
+    }
+
+    env.mem
+        .bytes_at_mut(output_ptr, output_len)
+        .copy_from_slice(&output);
+    env.mem.write(outputlen, output.len() as i32);
+    MrResult::Success as i32
+}
+
+fn null(_: &Mythroad) -> u32 {
+    MutVoidPtr::null().to_bits()
+}
+
+#[rustfmt::skip]
+pub const MR_C_FUNCTION_TABLE: FunctionExports = &[
+    Export::Func(export_c_func!(mr_malloc(_))),
+    Export::Func(export_c_func!(mr_free(_, _))),
+    Export::Func(export_c_func!(mr_realloc(_, _, _))), // 3
+    Export::Func(export_c_func!(mr_memcpy(_, _, _))),
+    Export::Func(export_c_func!(mr_memmove(_, _, _))),
+    Export::Func(export_c_func!(mr_strcpy(_, _))),
+    Export::Func(export_c_func!(mr_strncpy(_, _, _))),
+    Export::Func(export_c_func!(mr_strcat(_, _))),
+    Export::Func(export_c_func!(mr_strncat(_, _, _))),
+    Export::Func(export_c_func!(mr_memcmp(_, _, _))),
+    Export::Func(export_c_func!(mr_strcmp(_, _))),
+    Export::Func(export_c_func!(mr_strncmp(_, _, _))),
+    Export::Func(export_c_func!(mr_strcoll(_, _))),
+    Export::Func(export_c_func!(mr_memchr(_, _, _))),
+    Export::Func(export_c_func!(mr_memset(_, _, _))),
+    Export::Func(export_c_func!(mr_strlen(_))),
+    Export::Func(export_c_func!(mr_strstr(_, _))),
+    Export::Func(export_c_func!(mr_sprintf(_, _, _))),
+    Export::Func(export_c_func!(mr_atoi(_))),
+    Export::Func(export_c_func!(mr_strtoul(_, _, _))), // 20
+    Export::Func(export_c_func!(mr_rand())),
+    Export::Data(null),
+    Export::Func(export_c_func!(mr_stop_ex(_))), // V1939
+    Export::Data(export_c_data!(state.mr_c_internal_table)), // _mr_c_internal_table
+    Export::Data(export_c_data!(state.mr_c_port_table)), // _mr_c_port_table
+    Export::Func(export_c_func!(mr_c_function_new(_, _))), // 26
+    Export::Func(export_c_func!(mr_printf(_, _))),
+    Export::Func(export_c_func!(mr_mem_get(_, _))),
+    Export::Func(export_c_func!(mr_mem_free(_, _))),
+    Export::Func(export_c_func!(mr_draw_bitmap(_, _, _, _, _))),
+    Export::Func(export_c_func!(mr_get_char_bitmap(_, _, _, _))),
+    Export::Func(export_c_func!(mr_timer_start(_))),
+    Export::Func(export_c_func!(mr_timer_stop())),
+    Export::Func(export_c_func!(mr_get_time())),
+    Export::Func(export_c_func!(mr_get_datetime(_))),
+    Export::Func(export_c_func!(mr_get_user_info(_))),
+    Export::Func(export_c_func!(mr_sleep(_))), // 37
+    Export::Func(export_c_func!(mr_plat(_, _))),
+    Export::Func(export_c_func!(mr_plat_ex(_, _, _, _, _, _))), // 39
+    Export::Func(export_c_func!(mr_ferrno())),
+    Export::Func(export_c_func!(mr_open(_, _))),
+    Export::Func(export_c_func!(mr_close(_))),
+    Export::Func(export_c_func!(mr_info(_))),
+    Export::Func(export_c_func!(mr_write(_, _, _))),
+    Export::Func(export_c_func!(mr_read(_, _, _))),
+    Export::Func(export_c_func!(mr_seek(_, _, _))),
+    Export::Func(export_c_func!(mr_get_len(_))),
+    Export::Func(export_c_func!(mr_remove(_))),
+    Export::Func(export_c_func!(mr_rename(_, _))),
+    Export::Func(export_c_func!(mr_mkdir(_))),
+    Export::Func(export_c_func!(mr_rmdir(_))),
+    Export::Func(export_c_func!(mr_find_start(_, _, _))),
+    Export::Func(export_c_func!(mr_find_get_next(_, _, _))),
+    Export::Func(export_c_func!(mr_find_stop(_))), // 54
+    Export::Func(export_c_func!(mr_exit())),
+    Export::Func(export_c_func!(mr_start_shake(_))),
+    Export::Func(export_c_func!(mr_stop_shake())),
+    Export::Func(export_c_func!(mr_play_sound(_, _, _, _))),
+    Export::Func(export_c_func!(mr_stop_sound(_))), // 59
+    Export::Func(export_c_func!(mr_send_sms(_, _, _))),
+    Export::Func(export_c_func!(mr_call(_))),
+    Export::Func(export_c_func!(mr_get_network_id())),
+    Export::Func(export_c_func!(mr_connect_wap(_))),
+    Export::Func(export_c_func!(mr_menu_create(_, _))),
+    Export::Func(export_c_func!(mr_menu_set_item(_, _, _))),
+    Export::Func(export_c_func!(mr_menu_show(_))),
+    Export::Func(export_c_func!(mr_menu_set_focus(_, _))),
+    Export::Func(export_c_func!(mr_menu_release(_))),
+    Export::Func(export_c_func!(mr_menu_refresh(_))),
+    Export::Func(export_c_func!(mr_dialog_create(_, _, _))),
+    Export::Func(export_c_func!(mr_dialog_release(_))),
+    Export::Func(export_c_func!(mr_dialog_refresh(_, _, _, _))),
+    Export::Func(export_c_func!(mr_text_create(_, _, _))),
+    Export::Func(export_c_func!(mr_text_release(_))),
+    Export::Func(export_c_func!(mr_text_refresh(_, _, _))),
+    Export::Func(export_c_func!(mr_edit_create(_, _, _, _))),
+    Export::Func(export_c_func!(mr_edit_release(_))),
+    Export::Func(export_c_func!(mr_edit_get_text(_))),
+    Export::Func(export_c_func!(mr_win_create())),
+    Export::Func(export_c_func!(mr_win_release(_))),
+    Export::Func(export_c_func!(mr_get_screen_info(_))),
+    Export::Func(export_c_func!(mr_init_network(_, _))),
+    Export::Func(export_c_func!(mr_close_network())),
+    Export::Func(export_c_func!(mr_get_host_by_name(_, _))),
+    Export::Func(export_c_func!(mr_socket(_, _))),
+    Export::Func(export_c_func!(mr_connect(_, _, _, _))),
+    Export::Func(export_c_func!(mr_close_socket(_))),
+    Export::Func(export_c_func!(mr_recv(_, _, _))),
+    Export::Func(export_c_func!(mr_recvfrom(_, _, _, _, _))),
+    Export::Func(export_c_func!(mr_send(_, _, _))),
+    Export::Func(export_c_func!(mr_sendto(_, _, _, _, _))),
+    Export::Data(export_c_data!(state.mr_screen_buf)), // &mr_screenBuf
+    Export::Data(export_c_data!(state.mr_screen_w)),   // &mr_screen_w
+    Export::Data(export_c_data!(state.mr_screen_h)),   // &mr_screen_h
+    Export::Data(export_c_data!(state.mr_screen_bit)), // &mr_screen_bit
+    Export::Data(export_c_data!(state.mr_bitmap)),
+    Export::Data(export_c_data!(state.mr_tile)),
+    Export::Data(export_c_data!(state.mr_map)),
+    Export::Data(export_c_data!(state.mr_sound)),
+    Export::Data(export_c_data!(state.mr_sprite)),
+    Export::Data(export_c_data!(state.pack_filename)), // pack_filename
+    Export::Data(export_c_data!(state.start_filename)), // start_filename
+    Export::Data(export_c_data!(state.old_pack_filename)), // old_pack_filename
+    Export::Data(export_c_data!(state.old_start_filename)), // old_start_filename
+    Export::Data(export_c_data!(state.mr_ram_file)),   // &mr_ram_file
+    Export::Data(export_c_data!(state.mr_ram_file_len)), // &mr_ram_file_len
+    Export::Data(export_c_data!(state.mr_sound_on)),   // &mr_soundOn
+    Export::Data(export_c_data!(state.mr_shake_on)),   // &mr_shakeOn
+    Export::Data(export_c_data!(state.heap.mem_base)), // &LG_mem_base
+    Export::Data(export_c_data!(state.heap.mem_len)),  // &LG_mem_len
+    Export::Data(export_c_data!(state.heap.mem_end)),  // &LG_mem_end
+    Export::Data(export_c_data!(state.heap.mem_left)), // &LG_mem_left
+    Export::Data(export_c_data!(state.mr_sms_cfg_buf)), // &mr_sms_cfg_buf
+    Export::Func(export_c_func!(mr_md5_init(_))),
+    Export::Func(export_c_func!(mr_md5_append(_, _, _))),
+    Export::Func(export_c_func!(mr_md5_finish(_, _))),
+    Export::Func(export_c_func!(mr_load_sms_cfg())),
+    Export::Func(export_c_func!(mr_save_sms_cfg(_))),
+    Export::Func(export_c_func!(disp_up_ex(_, _, _, _))),
+    Export::Func(export_c_func!(draw_point(_, _, _))),
+    Export::Func(export_c_func!(draw_bitmap(_, _, _, _, _, _, _, _, _, _))),
+    Export::Func(export_c_func!(draw_bitmap_ex(_, _, _, _, _, _))),
+    Export::Func(export_c_func!(draw_rect(_, _, _, _, _, _, _))),
+    Export::Func(export_c_func!(draw_text(_, _, _, _, _, _, _, _))),
+    Export::Func(export_c_func!(bitmap_check(_, _, _, _, _, _, _))),
+    Export::Func(export_c_func!(mr_read_file(_, _, _))),
+    Export::Func(export_c_func!(mr_wstrlen(_))),
+    Export::Func(export_c_func!(mr_register_app(_, _, _))),
+    Export::Func(export_c_func!(draw_text_ex(_, _, _, _, _, _, _))), // 1936
+    Export::Func(export_c_func!(mr_eff_set_con(_, _, _, _, _, _, _))),
+    Export::Func(export_c_func!(mr_test_com(_, _, _))),
+    Export::Func(export_c_func!(mr_test_com1(_, _, _, _))), // 1938
+    Export::Func(export_c_func!(mr_c2u(_, _, _))),          // 1939
+    Export::Func(export_c_func!(mr_div(_, _))),             // 1941
+    Export::Func(export_c_func!(mr_mod(_, _))),
+    Export::Data(export_c_data!(state.heap.mem_min)), // &LG_mem_min
+    Export::Data(export_c_data!(state.heap.mem_top)), // &LG_mem_top
+    Export::Func(export_c_func!(mr_updcrc(_, _))),    // 1943
+    Export::Data(export_c_data!(state.start_file_parameter)), // start_fileparameter
+    Export::Data(export_c_data!(state.mr_sms_return_flag)), // &mr_sms_return_flag
+    Export::Data(export_c_data!(state.mr_sms_return_val)), // &mr_sms_return_val
+    Export::Func(export_c_func!(mr_unzip(_, _, _, _))), // 1950
+    Export::Data(export_c_data!(state.mr_exit_cb)),   // &mr_exit_cb
+    Export::Data(export_c_data!(state.mr_exit_cb_data)), // &mr_exit_cb_data
+    Export::Data(export_c_data!(state.entry)),        // mr_entry
+    Export::Func(export_c_func!(mr_plat_draw_char(_, _, _, _))), // 2004
+    Export::Data(export_c_data!(state.heap.mem_free)), // &LG_mem_free
+    Export::Func(export_c_func!(mr_transbitmap_draw(_, _, _, _, _, _, _, _, _, _))),
+    Export::Func(export_c_func!(mr_draw_region(_, _, _, _, _, _, _, _, _, _))),
+    Export::Data(null),
+];

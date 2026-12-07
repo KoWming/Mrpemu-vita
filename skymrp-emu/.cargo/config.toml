@@ -1,0 +1,14 @@
+# Relative paths resolve from skymrp-emu/, not this .cargo/ directory.
+[build]
+target-dir = "../.work-data/legacy-tmp/skymrp-test-target"
+
+[env]
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"
+TMPDIR = { value = "../.work-data/tmp", relative = true, force = false }
+
+[target.wasm32-unknown-emscripten]
+rustflags = [
+    "-C", "link-arg=-sUSE_SDL=2",
+    "-C", "link-arg=-sFORCE_FILESYSTEM=1",
+    "-C", "link-arg=-sALLOW_MEMORY_GROWTH=1",
+]

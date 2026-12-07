@@ -1,0 +1,4 @@
+{
+  "fallback": ["../assets/DroidSansFallbackFull.ttf"],
+  "characterFiles": ["../assets/gb2312.txt"]
+}

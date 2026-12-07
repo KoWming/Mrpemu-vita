@@ -1,0 +1,23 @@
+[package]
+name = "mrp-jit-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+arm32_cpu = { path = "../../skymrp-emu/vendor/arm32_cpu" }
+
+[target.'cfg(target_os = "vita")'.dependencies]
+vitasdk-sys = { version = "0.3.3", features = ["SceSysmem_stub", "SceLibKernel_stub", "ScePower_stub", "SceCtrl_stub"] }
+vita2d-sys = "0.1.1"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = "fat"
+codegen-units = 1

@@ -1,0 +1,182 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+#[macro_use]
+mod log;
+mod abi;
+#[cfg(not(feature = "embedded"))]
+pub mod audio;
+#[cfg(feature = "embedded")]
+#[path = "embedded/audio.rs"]
+pub mod audio;
+mod cpu;
+mod dsm;
+mod editbox;
+mod encoding;
+mod environment;
+mod font;
+mod fs;
+mod gzip;
+#[cfg(not(feature = "embedded"))]
+mod haptics;
+#[cfg(feature = "embedded")]
+#[path = "embedded/haptics.rs"]
+mod haptics;
+mod libc;
+#[cfg(feature = "lua")]
+mod lua;
+mod md5;
+mod mem;
+mod mrp;
+mod mythroad;
+mod options;
+mod paths;
+#[cfg(feature = "embedded")]
+mod runtime_profile;
+#[cfg(feature = "embedded")]
+pub use runtime_profile::RuntimeProfile;
+mod stack;
+mod syscall;
+mod transition_trace;
+#[cfg(not(feature = "embedded"))]
+mod window;
+#[cfg(feature = "embedded")]
+#[path = "embedded/window.rs"]
+mod window;
+
+mod window_types;
+#[cfg(feature = "embedded")]
+mod hosted;
+#[cfg(all(test, feature = "embedded"))]
+mod hosted_tests;
+// Timing-only baseline; ignored by default so normal test runs stay fast and
+// machine-independent. See the module docs for the explicit invocation.
+#[cfg(all(test, feature = "embedded"))]
+mod interpreter_bench_tests;
+#[cfg(feature = "embedded")]
+pub use fs::{
+    invalidate_host_dir_cache, merge_mrp_header_cache_entries, mrp_header_cache_known_names,
+    warm_host_dir_cache, warm_mrp_header_cache_ram_only,
+};
+#[cfg(feature = "embedded")]
+pub use hosted::{run_hosted, Host, RunOutcome};
+#[cfg(feature = "embedded")]
+pub use log::set_log_sink;
+#[cfg(feature = "embedded")]
+pub use window_types::{Event, Keycode, MrKey};
+
+#[cfg(not(any(feature = "desktop", feature = "embedded")))]
+compile_error!("Enable either desktop (default) or embedded");
+
+use environment::Environment;
+#[cfg(not(feature = "embedded"))]
+use std::path::PathBuf;
+
+/// This is the true entry point on Android (SDLActivity calls it after
+/// initialization). On other platforms the true entry point is in src/bin.rs.
+#[cfg(all(target_os = "android", not(feature = "embedded")))]
+#[no_mangle]
+pub extern "C" fn SDL_main(
+    _argc: std::ffi::c_int,
+    _argv: *const *const std::ffi::c_char,
+) -> std::ffi::c_int {
+    match main([String::new()].into_iter()) {
+        Ok(_) => echo!("skymrp finished"),
+        Err(e) => echo!("skymrp error: {e:?}"),
+    }
+    return 0;
+}
+
+#[cfg(not(feature = "embedded"))]
+const USAGE: &str = "\
+Usage:
+    skymrp path/to/example.mrp
+
+Options:
+    --help
+        Print this help text.
+";
+
+#[cfg(not(feature = "embedded"))]
+pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
+    let _ = args.next().unwrap(); // skip argv[0]
+
+    let mut mrp_path: Option<PathBuf> = None;
+    let mut option_args = Vec::new();
+    let mut options = options::Options::default();
+    for arg in args {
+        if arg == "--help" {
+            echo!("{}", USAGE);
+            echo!("{}", options::OPTIONS_HELP);
+            return Ok(());
+        } else if options.parse_argument(&arg)? {
+            option_args.push(arg);
+        } else if mrp_path.is_none() {
+            mrp_path = Some(PathBuf::from(arg));
+        } else {
+            echo!("{}", USAGE);
+            echo!("{}", options::OPTIONS_HELP);
+            return Err(format!("Unexpected arguments: {:?}", arg));
+        }
+    }
+
+    let mrp_path = if let Some(mrp_path) = mrp_path {
+        mrp_path
+    } else {
+        paths::ensure_mythroad_dir()?;
+        let cookie_path = paths::cookie_mrp_path()?;
+        if cookie_path.is_file() {
+            cookie_path
+        } else {
+            echo!("MRP file not found: {}", cookie_path.display());
+
+            let buttons = [
+                sdl2::messagebox::ButtonData {
+                    flags: sdl2::messagebox::MessageBoxButtonFlag::RETURNKEY_DEFAULT,
+                    button_id: 0,
+                    text: "Open Folder",
+                },
+                sdl2::messagebox::ButtonData {
+                    flags: sdl2::messagebox::MessageBoxButtonFlag::ESCAPEKEY_DEFAULT,
+                    button_id: 1,
+                    text: "Close",
+                },
+            ];
+            let clicked_button = sdl2::messagebox::show_message_box(
+                sdl2::messagebox::MessageBoxFlag::WARNING,
+                &buttons,
+                "MRP File Not Found",
+                "Place cookie.mrp in the mythroad folder.\n",
+                None,
+                None,
+            )
+            .map_err(|e| {
+                format!(
+                    "Message box for {} could not be shown: {e}",
+                    cookie_path.display()
+                )
+            })?;
+
+            if matches!(
+                clicked_button,
+                sdl2::messagebox::ClickedButton::CustomButton(button) if button.button_id == 0
+            ) {
+                let url = paths::url_for_opening_user_data_dir()?;
+                sdl2::url::open_url(&url)
+                    .map_err(|e| format!("Could not open SkyMRP folder: {e}"))?;
+            }
+            return Ok(());
+        }
+    };
+
+    for option_arg in option_args {
+        let parse_result = options.parse_argument(&option_arg);
+        assert!(parse_result == Ok(true));
+    }
+
+    let env = Environment::new(mrp_path, options.clone())?;
+    env.run();
+    Ok(())
+}

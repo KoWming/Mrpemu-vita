@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "source": "source.png",
+  "sourceSha256": "ae1411f763d7cc6e0a94a0f0c01e78208954e411bb75e2d1dbb7c54aec11ca6d",
+  "sourceSize": [2175, 480],
+  "background": { "minimumLuminance": 190, "maximumChroma": 24, "trimapRadius": 2, "alphaNoiseFloor": 0.04 },
+  "icons": {
+    "circle":   { "crop": [20, 40, 218, 240], "canvas": [16, 16], "content": [13.6, 13.6] },
+    "cross":    { "crop": [228, 40, 426, 240], "canvas": [16, 16], "content": [13.6, 13.6] },
+    "triangle": { "crop": [434, 40, 632, 240], "canvas": [16, 16], "content": [13.6, 13.6] },
+    "square":   { "crop": [636, 40, 834, 240], "canvas": [16, 16], "content": [13.6, 13.6] },
+    "l":        { "crop": [840, 72, 1024, 212], "canvas": [16, 16], "content": [14.5, 10.6] },
+    "padA":     { "crop": [1030, 65, 1228, 220] },
+    "r":        { "crop": [1236, 72, 1424, 212], "canvas": [16, 16], "content": [14.5, 10.6] },
+    "padB":     { "crop": [1430, 65, 1627, 220] },
+    "start":    { "crop": [1636, 79, 1892, 204], "canvas": [32, 16], "content": [22, 10] },
+    "select":   { "crop": [1900, 79, 2168, 205], "canvas": [32, 16], "content": [22, 10] },
+    "blank":    { "crop": [650, 262, 839, 457] },
+    "touchA":   { "crop": [839, 280, 1036, 443] },
+    "touchB":   { "crop": [1030, 280, 1226, 443] },
+    "play":     { "crop": [1262, 289, 1378, 430], "canvas": [16, 16], "content": [9, 11.2], "darkRim": true },
+    "lball":    { "crop": [1425, 246, 1618, 442] },
+    "rball":    { "crop": [1660, 246, 1855, 442] },
+    "dpad":     { "crop": [1900, 262, 2096, 461], "canvas": [16, 16], "content": [13.6, 13.6] }
+  }
+}

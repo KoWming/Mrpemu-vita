@@ -1,0 +1,21 @@
+[package]
+name = "arm32_cpu"
+description = "ARM32 ARMv5TE interpreter, vendored to fix the signed halfword multiply decode"
+version = "0.1.2"
+license = "MIT"
+edition = "2018"
+readme = "README.md"
+homepage = "https://github.com/dlunch/arm32_cpu"
+repository = "https://github.com/dlunch/arm32_cpu"
+
+# Local MIT fork: signed-halfword multiply decode/execute (previously shadowed
+# by generic data processing), inline hints, low-register access fast path,
+# duplicate ARM trace decode removal, opt-in instruction-class counters, and
+# Thumb high-byte and ARM bucket classification tables. Independent reference
+# features preserve the original linear classifiers for controlled A/B tests.
+[features]
+thumb-decode-reference = []
+arm-decode-reference = []
+
+[dependencies]
+log = { version = "0.4", features = ["release_max_level_off"] }

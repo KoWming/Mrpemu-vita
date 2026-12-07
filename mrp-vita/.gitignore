@@ -1,0 +1,11 @@
+/target/
+/bridge/target/
+/vita/target/
+/dist/
+/ui/node_modules/
+/ui/dist/
+/.pocket-build/
+*.vpk
+*.elf
+*.velf
+*.self

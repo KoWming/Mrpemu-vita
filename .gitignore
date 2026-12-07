@@ -1,0 +1,29 @@
+# Local toolchains, build caches, and agent workspace state
+/.tools/
+/.work-data/
+/AGENTS.md
+/STORAGE.md
+/vmrp-miyooflip/
+
+# Build outputs & package artifacts
+**/target/
+**/.pocket-build/
+**/node_modules/
+/mrp-vita/dist/
+*.vpk
+*.velf
+*.self
+*.elf
+*.verification.json
+
+# Game ROMs & runtime caches (never commit commercial or user game payloads)
+*.mrp
+.catalog_cache.json
+.mrp_headers.bin
+
+# OS & editor temporaries
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

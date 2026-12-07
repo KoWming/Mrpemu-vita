@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Host Tests & UI Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify repository contains zero bundled game ROMs or VPKs
+        run: |
+          set -euo pipefail
+          bad_files="$(find . -type f \( -iname '*.mrp' -o -iname '*.vpk' \) ! -path './.git/*' || true)"
+          if [[ -n "$bad_files" ]]; then
+            echo "::error::Forbidden game ROM (.mrp) or binary (.vpk) found in repository:"
+            echo "$bad_files"
+            exit 1
+          fi
+          ver="$(tr -d '[:space:]' < VERSION)"
+          if [[ ! "$ver" =~ ^[0-9]{2}\.[0-9]{2}$ ]]; then
+            echo "::error::VERSION '$ver' must match PS Vita APP_VER format XX.YY (e.g. 01.20)"
+            exit 1
+          fi
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libssl-dev python3 python3-pil
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and host build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            mrp-vita -> .work-data/legacy-tmp/mrp-vita-check-target
+            skymrp-emu -> .work-data/legacy-tmp/skymrp-test-target
+
+      - name: Install UI & PocketJS dependencies
+        run: |
+          (cd pocketjs && bun install --production --ignore-scripts)
+          (cd mrp-vita/ui && bun install --ignore-scripts)
+
+      - name: Run full host test suite & UI asset validation
+        run: |
+          bash mrp-vita/scripts/check.sh
+          bun test mrp-vita/scripts/package-vita.test.ts
+          bun mrp-vita/scripts/build-ui.ts
+          python3 mrp-vita/scripts/check-ui-fonts.py

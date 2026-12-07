@@ -1,0 +1,47 @@
+# Changelog
+
+## v0.3.1
+
+- Added WebAssembly support for running MRP apps in web browsers.
+- Added configurable emulated screen sizes using `--screen-size=WIDTHxHEIGHT`.
+- Fixed audio crackling issues.
+
+## v0.3.0
+
+- Added an ARM interpreter CPU backend with runtime selection using `--cpu`.
+- Added Linux ARMv7 release builds.
+- Added Android ARMv7 support with separate ARMv7, ARM64, and universal packages.
+- Fixed MRP file path resolution after changing the working directory.
+- Fixed direct MRP launches from paths containing non-ASCII characters.
+- Fixed creating missing files opened with DSM read and create flags.
+- Improved panic diagnostics with ARM registers and stack traces.
+
+## v0.2.1
+
+- Linux ARM64 release builds are now available with ALSA audio support.
+- Applications now pause and resume correctly when entering or leaving the background.
+- Improved network reset reliability by closing stale sockets.
+- Screen buffers now resize dynamically when display dimensions change.
+- DrawBitmap now handles image rotation and flipping correctly.
+- Game controllers are now supported using the following mappings:
+
+| Game controller | MRP key |
+| --- | --- |
+| D-pad | Directional keys |
+| A / B | A / B |
+| X / Y | Left / right soft key |
+| Start | Select |
+| Back | Right soft key |
+| Guide | Power |
+| L1 / R1 | `*` / `#` |
+
+## v0.2.0
+
+- Added Android support.
+- Added a responsive virtual keypad and haptic feedback.
+- Added multiline text input with IME support.
+- Improved resource loading performance for MRP packages.
+
+## v0.1.0
+
+First release.

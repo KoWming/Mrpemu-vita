@@ -1,0 +1,26 @@
+{
+  "logicalWidth":480,"logicalHeight":272,
+  "game":{"x":138,"y":0,"width":204,"height":272},
+  "menu":{"x":8,"y":8,"width":122,"height":26},
+  "controls":[
+    {"label":"左软键","key":17,"x":10,"y":61,"width":56,"height":28},
+    {"label":"右软键","key":18,"x":72,"y":61,"width":56,"height":28},
+    {"label":"上","key":12,"x":52,"y":103,"width":34,"height":33},
+    {"label":"左","key":14,"x":15,"y":140,"width":33,"height":34},
+    {"label":"确认","key":20,"x":52,"y":140,"width":34,"height":34},
+    {"label":"右","key":15,"x":90,"y":140,"width":33,"height":34},
+    {"label":"下","key":13,"x":52,"y":178,"width":34,"height":33},
+    {"label":"1","key":1,"x":352,"y":58,"width":36,"height":36},
+    {"label":"2","key":2,"x":393,"y":58,"width":36,"height":36},
+    {"label":"3","key":3,"x":434,"y":58,"width":36,"height":36},
+    {"label":"4","key":4,"x":352,"y":99,"width":36,"height":36},
+    {"label":"5","key":5,"x":393,"y":99,"width":36,"height":36},
+    {"label":"6","key":6,"x":434,"y":99,"width":36,"height":36},
+    {"label":"7","key":7,"x":352,"y":140,"width":36,"height":36},
+    {"label":"8","key":8,"x":393,"y":140,"width":36,"height":36},
+    {"label":"9","key":9,"x":434,"y":140,"width":36,"height":36},
+    {"label":"*","key":10,"x":352,"y":181,"width":36,"height":36},
+    {"label":"0","key":0,"x":393,"y":181,"width":36,"height":36},
+    {"label":"#","key":11,"x":434,"y":181,"width":36,"height":36}
+  ]
+}

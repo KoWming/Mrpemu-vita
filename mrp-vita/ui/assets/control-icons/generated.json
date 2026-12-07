@@ -1,0 +1,730 @@
+{
+  "sourceSha256": "ae1411f763d7cc6e0a94a0f0c01e78208954e411bb75e2d1dbb7c54aec11ca6d",
+  "master": {
+    "size": [
+      2175,
+      480
+    ],
+    "alpha0": 635282,
+    "alpha255": 398049,
+    "alphaPartial": 10669,
+    "coverageBounds": [
+      28,
+      46,
+      2160,
+      453
+    ],
+    "boundsCenterError": [
+      6.5,
+      9.5
+    ]
+  },
+  "fullres": {
+    "circle": {
+      "size": [
+        198,
+        200
+      ],
+      "alpha0": 12574,
+      "alpha255": 26384,
+      "alphaPartial": 642,
+      "coverageBounds": [
+        8,
+        6,
+        191,
+        192
+      ],
+      "boundsCenterError": [
+        0.5,
+        -1.0
+      ]
+    },
+    "cross": {
+      "size": [
+        198,
+        200
+      ],
+      "alpha0": 12585,
+      "alpha255": 26390,
+      "alphaPartial": 625,
+      "coverageBounds": [
+        7,
+        7,
+        190,
+        192
+      ],
+      "boundsCenterError": [
+        -0.5,
+        -0.5
+      ]
+    },
+    "triangle": {
+      "size": [
+        198,
+        200
+      ],
+      "alpha0": 12658,
+      "alpha255": 26316,
+      "alphaPartial": 626,
+      "coverageBounds": [
+        7,
+        7,
+        189,
+        192
+      ],
+      "boundsCenterError": [
+        -1.0,
+        -0.5
+      ]
+    },
+    "square": {
+      "size": [
+        198,
+        200
+      ],
+      "alpha0": 12548,
+      "alpha255": 26438,
+      "alphaPartial": 614,
+      "coverageBounds": [
+        6,
+        6,
+        189,
+        192
+      ],
+      "boundsCenterError": [
+        -1.5,
+        -1.0
+      ]
+    },
+    "l": {
+      "size": [
+        184,
+        140
+      ],
+      "alpha0": 5523,
+      "alpha255": 19647,
+      "alphaPartial": 590,
+      "coverageBounds": [
+        6,
+        6,
+        177,
+        131
+      ],
+      "boundsCenterError": [
+        -0.5,
+        -1.5
+      ]
+    },
+    "padA": {
+      "size": [
+        198,
+        155
+      ],
+      "alpha0": 6650,
+      "alpha255": 23328,
+      "alphaPartial": 712,
+      "coverageBounds": [
+        7,
+        8,
+        190,
+        146
+      ],
+      "boundsCenterError": [
+        -0.5,
+        -0.5
+      ]
+    },
+    "r": {
+      "size": [
+        188,
+        140
+      ],
+      "alpha0": 5647,
+      "alpha255": 20098,
+      "alphaPartial": 575,
+      "coverageBounds": [
+        6,
+        7,
+        180,
+        131
+      ],
+      "boundsCenterError": [
+        -1.0,
+        -1.0
+      ]
+    },
+    "padB": {
+      "size": [
+        197,
+        155
+      ],
+      "alpha0": 6689,
+      "alpha255": 23137,
+      "alphaPartial": 709,
+      "coverageBounds": [
+        7,
+        8,
+        189,
+        146
+      ],
+      "boundsCenterError": [
+        -0.5,
+        -0.5
+      ]
+    },
+    "start": {
+      "size": [
+        256,
+        125
+      ],
+      "alpha0": 7444,
+      "alpha255": 23949,
+      "alphaPartial": 607,
+      "coverageBounds": [
+        6,
+        6,
+        248,
+        117
+      ],
+      "boundsCenterError": [
+        -1.0,
+        -1.0
+      ]
+    },
+    "select": {
+      "size": [
+        268,
+        126
+      ],
+      "alpha0": 8056,
+      "alpha255": 25058,
+      "alphaPartial": 654,
+      "coverageBounds": [
+        8,
+        6,
+        260,
+        117
+      ],
+      "boundsCenterError": [
+        0.0,
+        -1.5
+      ]
+    },
+    "blank": {
+      "size": [
+        189,
+        195
+      ],
+      "alpha0": 7969,
+      "alpha255": 28113,
+      "alphaPartial": 773,
+      "coverageBounds": [
+        7,
+        7,
+        181,
+        187
+      ],
+      "boundsCenterError": [
+        -0.5,
+        -0.5
+      ]
+    },
+    "touchA": {
+      "size": [
+        197,
+        163
+      ],
+      "alpha0": 6806,
+      "alpha255": 24701,
+      "alphaPartial": 604,
+      "coverageBounds": [
+        7,
+        7,
+        190,
+        155
+      ],
+      "boundsCenterError": [
+        0.0,
+        -0.5
+      ]
+    },
+    "touchB": {
+      "size": [
+        196,
+        163
+      ],
+      "alpha0": 6719,
+      "alpha255": 24634,
+      "alphaPartial": 595,
+      "coverageBounds": [
+        7,
+        7,
+        189,
+        155
+      ],
+      "boundsCenterError": [
+        0.0,
+        -0.5
+      ]
+    },
+    "play": {
+      "size": [
+        116,
+        141
+      ],
+      "alpha0": 8684,
+      "alpha255": 7283,
+      "alphaPartial": 389,
+      "coverageBounds": [
+        8,
+        6,
+        108,
+        133
+      ],
+      "boundsCenterError": [
+        0.0,
+        -1.0
+      ]
+    },
+    "lball": {
+      "size": [
+        193,
+        196
+      ],
+      "alpha0": 12202,
+      "alpha255": 25038,
+      "alphaPartial": 588,
+      "coverageBounds": [
+        7,
+        8,
+        186,
+        187
+      ],
+      "boundsCenterError": [
+        0.0,
+        -0.5
+      ]
+    },
+    "rball": {
+      "size": [
+        195,
+        196
+      ],
+      "alpha0": 12561,
+      "alpha255": 25096,
+      "alphaPartial": 563,
+      "coverageBounds": [
+        8,
+        8,
+        187,
+        187
+      ],
+      "boundsCenterError": [
+        0.0,
+        -0.5
+      ]
+    },
+    "dpad": {
+      "size": [
+        196,
+        199
+      ],
+      "alpha0": 15762,
+      "alpha255": 22439,
+      "alphaPartial": 803,
+      "coverageBounds": [
+        7,
+        7,
+        188,
+        191
+      ],
+      "boundsCenterError": [
+        -0.5,
+        -0.5
+      ]
+    }
+  },
+  "runtime": {
+    "circle.png": {
+      "size": [
+        16,
+        16
+      ],
+      "alpha0": 85,
+      "alpha255": 112,
+      "alphaPartial": 59,
+      "coverageBounds": [
+        1,
+        1,
+        15,
+        15
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "circle@2x.png": {
+      "size": [
+        32,
+        32
+      ],
+      "alpha0": 393,
+      "alpha255": 496,
+      "alphaPartial": 135,
+      "coverageBounds": [
+        3,
+        2,
+        29,
+        30
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "cross.png": {
+      "size": [
+        16,
+        16
+      ],
+      "alpha0": 82,
+      "alpha255": 112,
+      "alphaPartial": 62,
+      "coverageBounds": [
+        1,
+        1,
+        15,
+        15
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "cross@2x.png": {
+      "size": [
+        32,
+        32
+      ],
+      "alpha0": 386,
+      "alpha255": 503,
+      "alphaPartial": 135,
+      "coverageBounds": [
+        3,
+        2,
+        29,
+        30
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "triangle.png": {
+      "size": [
+        16,
+        16
+      ],
+      "alpha0": 82,
+      "alpha255": 112,
+      "alphaPartial": 62,
+      "coverageBounds": [
+        1,
+        1,
+        15,
+        15
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "triangle@2x.png": {
+      "size": [
+        32,
+        32
+      ],
+      "alpha0": 387,
+      "alpha255": 503,
+      "alphaPartial": 134,
+      "coverageBounds": [
+        3,
+        2,
+        29,
+        30
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "square.png": {
+      "size": [
+        16,
+        16
+      ],
+      "alpha0": 84,
+      "alpha255": 112,
+      "alphaPartial": 60,
+      "coverageBounds": [
+        1,
+        1,
+        15,
+        15
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "square@2x.png": {
+      "size": [
+        32,
+        32
+      ],
+      "alpha0": 391,
+      "alpha255": 497,
+      "alphaPartial": 136,
+      "coverageBounds": [
+        3,
+        2,
+        29,
+        30
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "l.png": {
+      "size": [
+        16,
+        16
+      ],
+      "alpha0": 76,
+      "alpha255": 96,
+      "alphaPartial": 84,
+      "coverageBounds": [
+        1,
+        3,
+        15,
+        13
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "l@2x.png": {
+      "size": [
+        32,
+        32
+      ],
+      "alpha0": 396,
+      "alpha255": 513,
+      "alphaPartial": 115,
+      "coverageBounds": [
+        1,
+        5,
+        30,
+        27
+      ],
+      "boundsCenterError": [
+        -0.5,
+        0.0
+      ]
+    },
+    "r.png": {
+      "size": [
+        16,
+        16
+      ],
+      "alpha0": 76,
+      "alpha255": 96,
+      "alphaPartial": 84,
+      "coverageBounds": [
+        1,
+        3,
+        15,
+        13
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "r@2x.png": {
+      "size": [
+        32,
+        32
+      ],
+      "alpha0": 397,
+      "alpha255": 505,
+      "alphaPartial": 122,
+      "coverageBounds": [
+        2,
+        6,
+        31,
+        26
+      ],
+      "boundsCenterError": [
+        0.5,
+        0.0
+      ]
+    },
+    "start.png": {
+      "size": [
+        32,
+        16
+      ],
+      "alpha0": 272,
+      "alpha255": 148,
+      "alphaPartial": 92,
+      "coverageBounds": [
+        5,
+        3,
+        27,
+        13
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "start@2x.png": {
+      "size": [
+        64,
+        32
+      ],
+      "alpha0": 1171,
+      "alpha255": 688,
+      "alphaPartial": 189,
+      "coverageBounds": [
+        10,
+        6,
+        54,
+        26
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "select.png": {
+      "size": [
+        32,
+        16
+      ],
+      "alpha0": 274,
+      "alpha255": 148,
+      "alphaPartial": 90,
+      "coverageBounds": [
+        5,
+        3,
+        27,
+        13
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "select@2x.png": {
+      "size": [
+        64,
+        32
+      ],
+      "alpha0": 1216,
+      "alpha255": 688,
+      "alphaPartial": 144,
+      "coverageBounds": [
+        10,
+        6,
+        54,
+        26
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "play.png": {
+      "size": [
+        16,
+        16
+      ],
+      "alpha0": 176,
+      "alpha255": 38,
+      "alphaPartial": 42,
+      "coverageBounds": [
+        4,
+        3,
+        12,
+        13
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "play@2x.png": {
+      "size": [
+        32,
+        32
+      ],
+      "alpha0": 735,
+      "alpha255": 179,
+      "alphaPartial": 110,
+      "coverageBounds": [
+        7,
+        5,
+        25,
+        27
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "dpad.png": {
+      "size": [
+        16,
+        16
+      ],
+      "alpha0": 99,
+      "alpha255": 83,
+      "alphaPartial": 74,
+      "coverageBounds": [
+        1,
+        1,
+        15,
+        15
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    },
+    "dpad@2x.png": {
+      "size": [
+        32,
+        32
+      ],
+      "alpha0": 446,
+      "alpha255": 408,
+      "alphaPartial": 170,
+      "coverageBounds": [
+        3,
+        2,
+        29,
+        30
+      ],
+      "boundsCenterError": [
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "unchangedOpaqueInteriorPixels": 382313
+}
