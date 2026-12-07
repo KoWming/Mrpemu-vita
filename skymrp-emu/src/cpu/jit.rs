@@ -5016,7 +5016,7 @@ mod tests {
         ctx.regs[15] = 0x3360;
         let r12 = lockstep_execute(&mut ctx, &block_bx_thumb).expect("BX thumb lockstep");
         TEST_MEM_BASE.with(|c| c.set(prev_base));
-        assert_eq!(r12, thumb_target | 1, "ARM->Thumb switch must return (thumb_target | 1) for cross-ISA burst chaining");
+        assert_eq!(r12, 1, "ARM->Thumb switch must return odd sentinel 1 in r12");
         assert_eq!(ctx.regs[15], thumb_target);
         assert_eq!(ctx.cpsr & 0x20, 0x20, "ARM->Thumb switch must set CPSR.T");
     }

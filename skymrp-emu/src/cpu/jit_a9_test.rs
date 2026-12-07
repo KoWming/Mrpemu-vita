@@ -146,7 +146,7 @@ impl A9 {
             ctx.mem_base = saved_base;
             // Single-block dispatcher does not expose its internal r12 sentinel;
             // reconstruct only for scheduler assertions (not machine execution).
-            Ok(ctx.regs[15] | (((ctx.cpsr & 0x20) != 0) != block.is_thumb()) as u32)
+            Ok(if ((ctx.cpsr & 0x20) != 0) != block.is_thumb() { 1 } else { ctx.regs[15] })
         }
     }
 }

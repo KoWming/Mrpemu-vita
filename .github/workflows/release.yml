@@ -119,21 +119,21 @@ jobs:
         id: cache-vitasdk
         uses: actions/cache@v4
         with:
-          path: /usr/local/vitasdk
-          key: vitasdk-linux-x86_64-mrpemu-v1
+          path: ~/vitasdk
+          key: vitasdk-linux-x86_64-mrpemu-v2
 
       - name: Install VitaSDK & required portlibs
         if: steps.cache-vitasdk.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          sudo mkdir -p /usr/local/vitasdk
-          sudo chown -R "$USER:$USER" /usr/local/vitasdk
-          export VITASDK=/usr/local/vitasdk
+          export VITASDK="$HOME/vitasdk"
           export PATH="$VITASDK/bin:$PATH"
+          export VDPM_NONINTERACTIVE=1
+          rm -rf "$VITASDK" /tmp/vdpm
           git clone --depth=1 https://github.com/vitasdk/vdpm.git /tmp/vdpm
-          cd /tmp/vdpm
-          ./bootstrap-vitasdk.sh
-          ./vdpm zlib libpng libjpeg-turbo freetype vita2d openssl curl zstd pthread-embedded || ./install-all.sh
+          /tmp/vdpm/bootstrap-vitasdk.sh --install-dir "$VITASDK"
+          "$VITASDK/bin/vdpm" pacman -- --noconfirm --noprogressbar --noscriptlet --ask=4 \
+            --sync --needed zlib bzip2 libpng libjpeg-turbo freetype libvita2d openssl-1.1.1 curl zstd taihen
           rm -rf /tmp/vdpm
 
       - name: Setup Bun
@@ -167,10 +167,10 @@ jobs:
       - name: Build and structurally verify ${{ needs.resolve-version.outputs.vpk_name }}
         id: package
         env:
-          VITASDK: /usr/local/vitasdk
           MRP_APP_VER: ${{ needs.resolve-version.outputs.app_ver }}
         run: |
           set -euo pipefail
+          export VITASDK="$HOME/vitasdk"
           mkdir -p "$GITHUB_WORKSPACE/release-out"
           vpk_name="${{ needs.resolve-version.outputs.vpk_name }}"
           vpk_path="$GITHUB_WORKSPACE/release-out/${vpk_name}"
