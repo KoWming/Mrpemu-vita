@@ -170,6 +170,20 @@ impl InterpreterCpu {
                         }
                     }
 
+                    if pc > LINEAR_MEMORY_SIZE - 2 {
+                        log!(
+                            "CPU fault: Thumb PC out of bounds pc={:#x} lr={:#x} sp={:#x} cpsr={:#x} r0={:#x} r1={:#x} r2={:#x} r3={:#x}",
+                            pc,
+                            self.reg(14),
+                            self.reg(13),
+                            cpsr,
+                            self.reg(0),
+                            self.reg(1),
+                            self.reg(2),
+                            self.reg(3),
+                        );
+                        return CpuState::UndefinedInstruction(pc);
+                    }
                     if self.sampler.enabled {
                         self.sampler.record(pc, true);
                     }
@@ -238,6 +252,20 @@ impl InterpreterCpu {
                 }
             }
 
+            if pc > LINEAR_MEMORY_SIZE - 4 {
+                log!(
+                    "CPU fault: ARM PC out of bounds pc={:#x} lr={:#x} sp={:#x} cpsr={:#x} r0={:#x} r1={:#x} r2={:#x} r3={:#x}",
+                    pc,
+                    self.reg(14),
+                    self.reg(13),
+                    cpsr,
+                    self.reg(0),
+                    self.reg(1),
+                    self.reg(2),
+                    self.reg(3),
+                );
+                return CpuState::UndefinedInstruction(pc);
+            }
             if self.sampler.enabled {
                 let pc = self.cpu.reg_get(Mode::User, reg::PC);
                 self.sampler.record(pc, false);
@@ -489,5 +517,64 @@ impl ArmMemory for Memory {
             self.note_write(addr, 4);
             unsafe { (self.raw_data_ptr_mut().add(addr as usize) as *mut u32).write_unaligned(val); }
         }
+    }
+}
+
+#[cfg(test)]
+mod oob_and_interworking_tests {
+    use super::*;
+
+    #[test]
+    fn oob_pc_traps_immediately_instead_of_nop_sliding() {
+        let mut mem = Memory::new();
+        let mut cpu = InterpreterCpu::new();
+        cpu.set_cpsr(0x0000_0010); // ARM User mode
+        cpu.set_reg(15, LINEAR_MEMORY_SIZE + 0x100);
+        let mut ticks = 10_000;
+        let state = cpu.run_batch(&mut mem, &mut ticks, 0);
+        assert!(
+            matches!(state, CpuState::UndefinedInstruction(pc) if pc == LINEAR_MEMORY_SIZE + 0x100),
+            "ARM OOB PC must fault immediately, got {state:?}"
+        );
+        assert_eq!(ticks, 10_000, "ARM OOB PC must not burn ticks");
+
+        cpu.set_cpsr(0x0000_0030); // Thumb User mode
+        cpu.set_reg(15, LINEAR_MEMORY_SIZE + 0x200);
+        let state = cpu.run_batch(&mut mem, &mut ticks, 0);
+        assert!(
+            matches!(state, CpuState::UndefinedInstruction(pc) if pc == LINEAR_MEMORY_SIZE + 0x200),
+            "Thumb OOB PC must fault immediately, got {state:?}"
+        );
+        assert_eq!(ticks, 10_000, "Thumb OOB PC must not burn ticks");
+    }
+
+    #[test]
+    fn arm_mov_pc_lr_interworks_to_thumb_and_aligns_arm() {
+        let mut mem = Memory::new();
+        let mut cpu = InterpreterCpu::new();
+        // 0x1000: MOV pc, lr (0xe1a0_f00e)
+        mem.write(MutPtr::from_bits(0x1000), 0xe1a0_f00eu32);
+        // 0x2000: Thumb MOVS r0, #7 (0x2007)
+        mem.write(MutPtr::from_bits(0x2000), 0x2007u16);
+
+        cpu.set_cpsr(0x0000_0010); // ARM
+        cpu.set_reg(14, 0x2001); // Thumb return address
+        cpu.set_reg(15, 0x1000);
+        let mut ticks = 2;
+        let state = cpu.run_batch(&mut mem, &mut ticks, 0);
+        assert!(matches!(state, CpuState::Normal));
+        assert_eq!(cpu.cpsr() & 0x20, 0x20, "MOV pc, lr with bit0=1 must enter Thumb");
+        assert_eq!(cpu.reg(0), 7, "Thumb instruction at 0x2000 must execute cleanly");
+        assert_eq!(cpu.reg(15), 0x2002);
+
+        // Even target with bit1=1 (0x2002) must stay ARM and clear bit1 to 0x2000.
+        cpu.set_cpsr(0x0000_0010);
+        cpu.set_reg(14, 0x2002);
+        cpu.set_reg(15, 0x1000);
+        let mut ticks = 1;
+        let state = cpu.run_batch(&mut mem, &mut ticks, 0);
+        assert!(matches!(state, CpuState::Normal));
+        assert_eq!(cpu.cpsr() & 0x20, 0, "MOV pc, lr with bit0=0 must stay ARM");
+        assert_eq!(cpu.reg(15), 0x2000, "ARM PC must be 4-byte aligned");
     }
 }

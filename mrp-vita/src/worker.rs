@@ -13,6 +13,8 @@ struct WorkerHost {
     jit_enabled: bool, jit_sample: Option<std::time::Instant>,
     cpu_sample:std::time::Instant, cpu_instructions:u64, cpu_svc:u64,
     pause_started: Option<std::time::Instant>,
+    screen_size: (u32, u32),
+    mopo_bridge: Option<Arc<crate::mopo::MopoBridge>>,
 }
 impl skymrp::Host for WorkerHost {
     fn on_started(&mut self) {
@@ -58,10 +60,60 @@ impl skymrp::Host for WorkerHost {
         }
     }
     fn speed_multiplier(&self) -> f32 {
-        crate::settings::get_speed_multiplier()
+        effective_worker_speed_multiplier(self.mopo_bridge.is_some(), crate::settings::get_speed_multiplier())
     }
     fn heap_size_kb(&self) -> Option<usize> {
-        Some(crate::settings::get_current_settings().heap_size)
+        Some(effective_worker_heap_size_kb(
+            self.mopo_bridge.is_some(),
+            crate::settings::get_current_settings().heap_size,
+        ))
+    }
+    fn screen_size(&self) -> (u32, u32) {
+        self.screen_size
+    }
+    fn strict_live_clock(&self) -> bool {
+        self.mopo_bridge.is_some()
+    }
+    fn on_text_input_started(&mut self, _title: &str, _initial: &str, _input_type: i32, _max_len: usize) {
+        // In-game `mr_editCreate` uses the built-in side-wing 9-key T9 / abc / ABC / 123
+        // input method directly inside the framebuffer without popping up `SceImeDialog`.
+    }
+    fn on_text_input_stopped(&mut self) {}
+    fn take_esb_send_packet(&mut self) -> Option<skymrp::EsbSendPacket> {
+        self.mopo_bridge.as_ref().and_then(|b| b.take_esb_send_packet())
+    }
+    fn on_esb_state_change(&mut self, state: u8) {
+        if let Some(ref b) = self.mopo_bridge {
+            b.on_esb_state_change(state);
+        }
+    }
+    fn on_esb_receive_message(&mut self, mod_id: i32, data: &[u8]) {
+        if let Some(ref b) = self.mopo_bridge {
+            b.on_esb_receive_message(mod_id, data);
+        }
+    }
+    fn on_esb_send_result(&mut self, mod_id: i32, success: bool, seq_id: i32) {
+        if let Some(ref b) = self.mopo_bridge {
+            b.on_esb_send_result(mod_id, success, seq_id);
+        }
+    }
+    fn on_esb_main_ext_state_change(&mut self, state: u8) {
+        if let Some(ref b) = self.mopo_bridge {
+            b.on_main_ext_state_change(state);
+        }
+    }
+    fn get_start_mrp_param(&mut self, ext_id: i32) -> Option<skymrp::StartMrpParam> {
+        self.mopo_bridge.as_ref().and_then(|b| b.get_start_mrp_param(ext_id))
+    }
+    fn on_return_entry_ui(&mut self, code: i32) {
+        if let Some(ref b) = self.mopo_bridge {
+            b.on_return_entry_ui(code);
+        }
+    }
+    fn on_start_mrp_error(&mut self) {
+        if let Some(ref b) = self.mopo_bridge {
+            b.on_start_mrp_error();
+        }
     }
     fn runtime_profiling_enabled(&self) -> bool { self.runtime_profiling }
     fn jit_enabled(&self) -> bool { self.jit_enabled }
@@ -82,9 +134,26 @@ impl skymrp::Host for WorkerHost {
             crate::diagnostics::record(&format!("perf top_svc {summary}"));
         }
     }
-    fn poll_event(&mut self) -> Option<skymrp::Event> { self.events.try_recv().ok() }
+    fn poll_event(&mut self) -> Option<skymrp::Event> {
+        if let Some(ref b) = self.mopo_bridge {
+            if let Some((code, param0, param1)) = b.pop_event() {
+                return Some(skymrp::Event::Custom { code, param0, param1 });
+            }
+        }
+        self.events.try_recv().ok()
+    }
     fn wait_event(&mut self, timeout: std::time::Duration) -> Option<skymrp::Event> {
-        self.events.recv_timeout(timeout).ok()
+        if let Some(ref b) = self.mopo_bridge {
+            if let Some((code, param0, param1)) = b.pop_event() {
+                return Some(skymrp::Event::Custom { code, param0, param1 });
+            }
+        }
+        let wait = if self.mopo_bridge.is_some() {
+            timeout.min(std::time::Duration::from_millis(50))
+        } else {
+            timeout
+        };
+        self.events.recv_timeout(wait).ok()
     }
     fn should_stop(&mut self) -> bool {
         self.checks+=1;
@@ -134,6 +203,40 @@ impl From<WorkerSendError> for String {
 
 fn effective_jit_request(requested: bool, profiling: bool) -> bool { requested && !profiling }
 
+/// Online MopO community games (`gwyaz.mrp` / `gwysns.mrp` / `gwy/*.mrp`) communicate
+/// with live remote game servers that measure real-time arrival intervals of `mrc_timer`
+/// heartbeats and movement ticks. Always lock MopO sessions to `1.0x` real-time parity
+/// with official `冒泡社区.apk` (`libmrpoid.so`), regardless of offline speed settings.
+#[inline]
+pub(crate) fn effective_worker_speed_multiplier(is_mopo_online: bool, configured_speed: f32) -> f32 {
+    if is_mopo_online {
+        1.0
+    } else {
+        configured_speed
+    }
+}
+
+/// Official Android `冒泡社区.apk` (`libMrpoid_V2034`) defaults `memSize` to 2 MiB (2048 KiB).
+/// `gwysns.mrp` allocates almost the entire `LG_mem_left` (`- 100 KiB`) into its own internal
+/// sub-heap whose `subheap_free` (`gwysns:0x4a2c`) omits alignment and next-block overlap checks
+/// and relies solely on `ptr + aligned_len > subheap_end` to reject invalid `mrc_free()` calls
+/// on static ROM strings (such as 幻想三国 `sanguo.ext` battle-end `mrc_free("1")` whose preceding
+/// ROM word `">Hp\0"` = `0x0070483e` ≈ 7.02 MiB). Under an 8 MiB heap, `0x00704848` fits inside
+/// `gwysns`'s 7.85 MiB sub-heap and frees 7.02 MiB of live game RAM including `sanguo.ext`'s `r9`.
+/// Locking MopO online sessions to official 2 MiB (`2048` KiB, sub-heap ≈ 1.85 MiB < smallest
+/// 3-char ASCII word `0x00202020` ≈ 2.01 MiB) preserves official `冒泡社区.apk` parity without
+/// altering standalone offline MRP games.
+pub(crate) const MOPO_ONLINE_HEAP_SIZE_KB: usize = 2048;
+
+#[inline]
+pub(crate) fn effective_worker_heap_size_kb(is_mopo_online: bool, configured_heap_kb: usize) -> usize {
+    if is_mopo_online {
+        MOPO_ONLINE_HEAP_SIZE_KB
+    } else {
+        configured_heap_kb
+    }
+}
+
 // Marker files let a title opt out of the native JIT without a rebuild. The
 // built-in per-title compatibility list that used to live here is gone: its only
 // entry (`2012-ghdljdb-312244`) was recorded in v00.89, before the v00.90/v00.91
@@ -180,18 +283,35 @@ pub struct Worker {
 }
 impl Worker {
     pub fn spawn(path: PathBuf) -> Result<Self, String> {
-        Self::spawn_inner(None, path)
+        let screen_size = crate::settings::get_configured_screen_size();
+        Self::spawn_inner(None, path, screen_size, None)
     }
 
     /// Spawn the emulation worker and run containment + MRP header verification
     /// on Core 1 so Core 0 never blocks on `ux0:` flash I/O when starting a game.
     pub fn spawn_checked(root: PathBuf, path: PathBuf) -> Result<Self, String> {
-        Self::spawn_inner(Some(root), path)
+        let screen_size = crate::settings::get_configured_screen_size();
+        Self::spawn_inner(Some(root), path, screen_size, None)
     }
 
-    fn spawn_inner(verify_root: Option<PathBuf>, path: PathBuf) -> Result<Self, String> {
+    /// Spawn a MopO community host worker running `gwyaz.mrp` with ESB & sub-module
+    /// launcher callbacks attached.
+    pub fn spawn_mopo(
+        path: PathBuf,
+        screen_size: (u32, u32),
+        bridge: Arc<crate::mopo::MopoBridge>,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(None, path, screen_size, Some(bridge))
+    }
+
+    fn spawn_inner(
+        verify_root: Option<PathBuf>,
+        path: PathBuf,
+        screen_size: (u32, u32),
+        mopo_bridge: Option<Arc<crate::mopo::MopoBridge>>,
+    ) -> Result<Self, String> {
         let frames = FrameMailbox::default();
-        let (events, receiver) = mpsc::sync_channel(128);
+        let (events, receiver) = mpsc::sync_channel(512);
         let stop = Arc::new(AtomicBool::new(false));
         let started = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
@@ -241,7 +361,13 @@ impl Worker {
                 crate::diagnostics::record(&format!("jit request {jit_requested} from {jit_reason}"));
                 let jit_enabled = effective_jit_request(jit_requested, runtime_profiling);
                 crate::diagnostics::record(&format!("execution profiling enabled={runtime_profiling}; jit_requested={jit_requested} jit_enabled={jit_enabled}; profiling forces interpreter"));
-                let host = WorkerHost { frames: host_frames, events: receiver, stop: host_stop, started: host_started, paused: host_paused, frame_failed: host_frame_failed, frame_count: 0, checks: 0, heartbeat: std::time::Instant::now(), runtime_profiling, jit_enabled, jit_sample: None, cpu_sample: std::time::Instant::now(), cpu_instructions: 0, cpu_svc: 0, pause_started: None };
+                let effective_heap_kb = effective_worker_heap_size_kb(mopo_bridge.is_some(), settings.heap_size);
+                crate::diagnostics::record(&format!(
+                    "worker profile mopo={} heap_kb={effective_heap_kb} (configured_heap_kb={})",
+                    mopo_bridge.is_some(),
+                    settings.heap_size
+                ));
+                let host = WorkerHost { frames: host_frames, events: receiver, stop: host_stop, started: host_started, paused: host_paused, frame_failed: host_frame_failed, frame_count: 0, checks: 0, heartbeat: std::time::Instant::now(), runtime_profiling, jit_enabled, jit_sample: None, cpu_sample: std::time::Instant::now(), cpu_instructions: 0, cpu_svc: 0, pause_started: None, screen_size, mopo_bridge };
                 crate::diagnostics::record(&format!("worker loading {:?} size={:?}",path,verified_size));
                 let started_at=std::time::Instant::now();
                 let result=skymrp::run_hosted(path,host);
@@ -264,6 +390,23 @@ impl Worker {
             Err(TrySendError::Full(_)) => {
                 self.request_stop();
                 Err(WorkerSendError::Full)
+            }
+            Err(TrySendError::Disconnected(_)) => Err(WorkerSendError::Disconnected),
+        }
+    }
+    /// Backpressure-tolerant send for live online MopO sessions: brief map-loading
+    /// or network stalls must not terminate the active ESB session on queue full.
+    /// Returns `Ok(true)` if delivered, `Ok(false)` if coalesced/dropped under pressure.
+    pub fn send_mopo(&self, event: skymrp::Event) -> Result<bool, WorkerSendError> {
+        match self.events.try_send(event) {
+            Ok(()) => Ok(true),
+            Err(TrySendError::Full(skymrp::Event::MouseMove(_))) => Ok(false),
+            Err(TrySendError::Full(dropped)) => {
+                crate::diagnostics::record(&format!(
+                    "mopo: input queue saturated (512); dropping transient event {:?} without stopping ESB",
+                    dropped
+                ));
+                Ok(false)
             }
             Err(TrySendError::Disconnected(_)) => Err(WorkerSendError::Disconnected),
         }
@@ -377,6 +520,8 @@ mod tests {
             cpu_instructions: 0,
             cpu_svc: 0,
             pause_started: None,
+            screen_size: (240, 320),
+            mopo_bridge: None,
         };
         host.on_paused(true);
         assert!(host.pause_started.is_some());
@@ -389,5 +534,86 @@ mod tests {
         // Advancing cpu_sample by the ~60ms pause leaves elapsed well below 40ms.
         assert!(host.cpu_sample.elapsed() < std::time::Duration::from_millis(40));
         assert!(host.jit_sample.unwrap().elapsed() < std::time::Duration::from_millis(40));
+    }
+    #[test] fn mopo_online_sessions_lock_speed_multiplier_to_realtime() {
+        for configured in [0.5_f32, 1.0, 1.5, 2.0, 3.0] {
+            assert_eq!(effective_worker_speed_multiplier(true, configured), 1.0);
+            assert_eq!(effective_worker_speed_multiplier(false, configured), configured);
+        }
+    }
+    #[test] fn mopo_online_sessions_lock_heap_size_to_official_2mb() {
+        for configured in [1024usize, 2048, 4096, 8192, 16384] {
+            assert_eq!(effective_worker_heap_size_kb(true, configured), MOPO_ONLINE_HEAP_SIZE_KB);
+            assert_eq!(effective_worker_heap_size_kb(false, configured), configured);
+        }
+    }
+    #[test] fn worker_host_enables_strict_live_clock_only_for_mopo_online() {
+        use skymrp::Host;
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let offline = WorkerHost {
+            frames: FrameMailbox::default(),
+            events: rx,
+            stop: Arc::new(AtomicBool::new(false)),
+            started: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            frame_failed: Arc::new(AtomicBool::new(false)),
+            frame_count: 0,
+            checks: 0,
+            heartbeat: std::time::Instant::now(),
+            runtime_profiling: false,
+            jit_enabled: true,
+            jit_sample: None,
+            cpu_sample: std::time::Instant::now(),
+            cpu_instructions: 0,
+            cpu_svc: 0,
+            pause_started: None,
+            screen_size: (240, 320),
+            mopo_bridge: None,
+        };
+        assert!(!offline.strict_live_clock());
+
+        let (_tx2, rx2) = mpsc::sync_channel(1);
+        let bridge = Arc::new(crate::mopo::MopoBridge::new(
+            String::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+            false,
+            None,
+        ));
+        let online = WorkerHost {
+            frames: FrameMailbox::default(),
+            events: rx2,
+            stop: Arc::new(AtomicBool::new(false)),
+            started: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            frame_failed: Arc::new(AtomicBool::new(false)),
+            frame_count: 0,
+            checks: 0,
+            heartbeat: std::time::Instant::now(),
+            runtime_profiling: false,
+            jit_enabled: true,
+            jit_sample: None,
+            cpu_sample: std::time::Instant::now(),
+            cpu_instructions: 0,
+            cpu_svc: 0,
+            pause_started: None,
+            screen_size: (240, 320),
+            mopo_bridge: Some(bridge),
+        };
+        assert!(online.strict_live_clock());
+    }
+    #[test] fn send_mopo_absorbs_backpressure_without_stopping_worker() {
+        let (events, receiver) = mpsc::sync_channel(1);
+        let worker = Worker::test_fixture(events, thread::spawn(|| Ok(skymrp::RunOutcome::Exited)), true, false, false);
+        assert_eq!(worker.send_mopo(skymrp::Event::KeyDown(skymrp::MrKey::Select)), Ok(true));
+        // Saturated queue drops transient event instead of killing the online session.
+        assert_eq!(worker.send_mopo(skymrp::Event::KeyDown(skymrp::MrKey::Num2)), Ok(false));
+        assert!(!worker.stop.load(Ordering::Acquire));
+        drop(receiver);
+        assert_eq!(
+            worker.send_mopo(skymrp::Event::KeyUp(skymrp::MrKey::Select)),
+            Err(WorkerSendError::Disconnected)
+        );
     }
 }

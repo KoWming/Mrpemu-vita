@@ -82,6 +82,20 @@ const MR_ACI_LOAD: u32 = 2222;
 const MR_ACI_PLAY: u32 = 2223;
 const MR_ACI_STOP: u32 = 2224;
 const MR_ACI_FREE: u32 = 2225;
+// MopO / SkyMobi community ESB & sub-module launcher extensions (mr_platEx)
+const MR_PLATEX_GET_PLATFORM_TYPE: u32 = 0x0009_0004;
+const MR_PLATEX_ESB_GET_SEND_DATA: u32 = 0x0020_0000;
+const MR_PLATEX_ESB_STATE_CHANGE: u32 = 0x0020_0001;
+const MR_PLATEX_ESB_RECEIVE_MESSAGE: u32 = 0x0020_0002;
+const MR_PLATEX_ESB_SEND_RESULT: u32 = 0x0020_0003;
+const MR_PLATEX_ESB_MAIN_EXT_STATE_CHANGE: u32 = 0x0020_0004;
+const MR_PLATEX_ESB_GET_EX_MESSAGE_DATA: u32 = 0x0020_0005;
+const MR_PLATEX_ESB_SEND_EX_MESSAGE_TO_SDK: u32 = 0x0020_0006;
+const MR_PLATEX_GET_START_MRP_PARAM: u32 = 0x0020_0100;
+const MR_PLATEX_RETURN_ENTRY_UI: u32 = 0x0020_0101;
+const MR_PLATEX_GET_START_MRP_PARAM_EX: u32 = 0x0020_0102;
+const MR_PLATEX_RETURN_ENTRY_UI_EX: u32 = 0x0020_0103;
+const MR_PLATEX_SET_START_MRP_ERROR: u32 = 0x0020_0104;
 pub(crate) const MR_KEY_PRESS: i32 = 0;
 pub(crate) const MR_KEY_RELEASE: i32 = 1;
 pub(crate) const MR_MOUSE_DOWN: i32 = 2;
@@ -365,10 +379,189 @@ pub(crate) fn mr_plat_ex(
         | 1322
         | 1324
         | 1326 => MrResult::Success as i32,
+        MR_PLATEX_GET_PLATFORM_TYPE
+        | MR_PLATEX_ESB_GET_SEND_DATA..=MR_PLATEX_ESB_SEND_EX_MESSAGE_TO_SDK
+        | MR_PLATEX_GET_START_MRP_PARAM..=MR_PLATEX_SET_START_MRP_ERROR => {
+            handle_mopo_plat_ex(env, code, input, input_len, output, output_len)
+        }
         _ => {
             log_dbg!("Mythroad: mr_platEx(code={code}, input={input:?}, input_len={input_len}) not implemented");
             MrResult::Ignored as i32
         }
+    }
+}
+
+#[cfg(feature = "embedded")]
+fn guest_range_valid(addr: u32, len: u32) -> bool {
+    addr != 0
+        && addr
+            .checked_add(len)
+            .is_some_and(|end| end <= LINEAR_MEMORY_SIZE)
+}
+
+#[cfg(feature = "embedded")]
+fn handle_mopo_plat_ex(
+    env: &mut Environment,
+    code: u32,
+    input: ConstPtr<u8>,
+    input_len: u32,
+    output: MutPtr<MutPtr<u8>>,
+    output_len: MutPtr<i32>,
+) -> i32 {
+    match code {
+        // Matches libmrpoid.so mr_platEx(0x00090004) => 5 (Mrpoid/Android platform ID)
+        MR_PLATEX_GET_PLATFORM_TYPE => 5,
+        MR_PLATEX_ESB_GET_SEND_DATA => {
+            // `output` points directly to a 16-byte guest EsbSendData struct:
+            //   +0x00: u32 data_ptr (IN: guest buffer)
+            //   +0x04: i32 mod_id   (OUT)
+            //   +0x08: i32 seq_id   (OUT)
+            //   +0x0C: i32 data_len (IN: capacity, OUT: written bytes)
+            let req_addr = output.to_bits();
+            if !guest_range_valid(req_addr, 16) {
+                return MrResult::Failed as i32;
+            }
+            let req_ptr: MutPtr<u32> = output.cast();
+            let data_ptr: u32 = env.mem.read(req_ptr);
+            let cap: i32 = env.mem.read(req_ptr + 3) as i32;
+            if data_ptr == 0 || cap <= 0 {
+                return MrResult::Failed as i32;
+            }
+            let Some(pkt) = env.window.take_esb_send_packet() else {
+                return MrResult::Failed as i32;
+            };
+            let len = pkt.data.len();
+            if len == 0 || len > cap as usize || !guest_range_valid(data_ptr, len as u32) {
+                return MrResult::Failed as i32;
+            }
+            env.mem
+                .bytes_at_mut(MutPtr::from_bits(data_ptr), len as u32)
+                .copy_from_slice(&pkt.data);
+            env.cpu.notify_memory_write(&mut env.mem, data_ptr, len as u32);
+            env.mem.write(req_ptr + 1, pkt.mod_id as u32);
+            env.mem.write(req_ptr + 2, pkt.seq_id as u32);
+            env.mem.write(req_ptr + 3, len as u32);
+            env.cpu.notify_memory_write(&mut env.mem, req_addr, 16);
+            MrResult::Success as i32
+        }
+        MR_PLATEX_ESB_STATE_CHANGE => {
+            if !guest_range_valid(input.to_bits(), 1) {
+                return MrResult::Failed as i32;
+            }
+            let state: u8 = env.mem.read(input);
+            env.window.on_esb_state_change(state);
+            MrResult::Success as i32
+        }
+        MR_PLATEX_ESB_RECEIVE_MESSAGE => {
+            // `input` points to a 16-byte guest struct:
+            //   +0x00: u32 data_ptr
+            //   +0x04: i32 mod_id
+            //   +0x08: u32 reserved
+            //   +0x0C: i32 data_len
+            let in_addr = input.to_bits();
+            if !guest_range_valid(in_addr, 16) {
+                return MrResult::Failed as i32;
+            }
+            let in_ptr: ConstPtr<u32> = input.cast();
+            let data_ptr: u32 = env.mem.read(in_ptr);
+            let mod_id: i32 = env.mem.read(in_ptr + 1) as i32;
+            let data_len: i32 = env.mem.read(in_ptr + 3) as i32;
+            if data_len > 0 && guest_range_valid(data_ptr, data_len as u32) {
+                let bytes = env
+                    .mem
+                    .bytes_at(ConstPtr::from_bits(data_ptr), data_len as u32)
+                    .to_vec();
+                env.window.on_esb_receive_message(mod_id, &bytes);
+            }
+            MrResult::Success as i32
+        }
+        MR_PLATEX_ESB_SEND_RESULT => {
+            // `input` points to a 12-byte guest struct:
+            //   +0x00: i32 mod_id
+            //   +0x04: i32 result (-1 => failed, else success)
+            //   +0x08: i32 seq_id
+            let in_addr = input.to_bits();
+            if !guest_range_valid(in_addr, 12) {
+                return MrResult::Failed as i32;
+            }
+            let in_ptr: ConstPtr<u32> = input.cast();
+            let mod_id: i32 = env.mem.read(in_ptr) as i32;
+            let result: i32 = env.mem.read(in_ptr + 1) as i32;
+            let seq_id: i32 = env.mem.read(in_ptr + 2) as i32;
+            env.window.on_esb_send_result(mod_id, result != -1, seq_id);
+            MrResult::Success as i32
+        }
+        MR_PLATEX_ESB_MAIN_EXT_STATE_CHANGE => {
+            if !guest_range_valid(input.to_bits(), 1) {
+                return MrResult::Failed as i32;
+            }
+            let state: u8 = env.mem.read(input);
+            env.window.on_esb_main_ext_state_change(state);
+            MrResult::Success as i32
+        }
+        MR_PLATEX_ESB_GET_EX_MESSAGE_DATA => MrResult::Failed as i32,
+        MR_PLATEX_ESB_SEND_EX_MESSAGE_TO_SDK => MrResult::Success as i32,
+        MR_PLATEX_GET_START_MRP_PARAM | MR_PLATEX_GET_START_MRP_PARAM_EX => {
+            let buf_ptr = env.mythroad.state.start_mrp_param_buf;
+            let buf_len = crate::hosted::START_MRP_PARAM_LEN as u32;
+            env.mem.bytes_at_mut(buf_ptr, buf_len).fill(0);
+            if output.is_null() || output_len.is_null() {
+                return MrResult::Failed as i32;
+            }
+            let ext_id = if code == MR_PLATEX_GET_START_MRP_PARAM_EX {
+                input_len as i32
+            } else {
+                0
+            };
+            let Some(param) = env.window.get_start_mrp_param(ext_id) else {
+                return MrResult::Failed as i32;
+            };
+            if code == MR_PLATEX_GET_START_MRP_PARAM_EX && param.node_type == 0 {
+                return MrResult::Failed as i32;
+            }
+            let encoded = param.encode_1868();
+            env.mem
+                .bytes_at_mut(buf_ptr, buf_len)
+                .copy_from_slice(&encoded);
+            env.cpu
+                .notify_memory_write(&mut env.mem, buf_ptr.to_bits(), buf_len);
+            env.mem.write(output, buf_ptr);
+            env.cpu
+                .notify_memory_write(&mut env.mem, output.to_bits(), 4);
+            env.mem.write(output_len, buf_len as i32);
+            env.cpu
+                .notify_memory_write(&mut env.mem, output_len.to_bits(), 4);
+            MrResult::Success as i32
+        }
+        MR_PLATEX_RETURN_ENTRY_UI => {
+            env.window.on_return_entry_ui(0);
+            MrResult::Success as i32
+        }
+        MR_PLATEX_RETURN_ENTRY_UI_EX => {
+            env.window.on_return_entry_ui(input_len as i32);
+            MrResult::Success as i32
+        }
+        MR_PLATEX_SET_START_MRP_ERROR => {
+            env.window.on_start_mrp_error();
+            MrResult::Success as i32
+        }
+        _ => MrResult::Ignored as i32,
+    }
+}
+
+#[cfg(not(feature = "embedded"))]
+fn handle_mopo_plat_ex(
+    _env: &mut Environment,
+    code: u32,
+    _input: ConstPtr<u8>,
+    _input_len: u32,
+    _output: MutPtr<MutPtr<u8>>,
+    _output_len: MutPtr<i32>,
+) -> i32 {
+    if code == MR_PLATEX_GET_PLATFORM_TYPE {
+        5
+    } else {
+        MrResult::Ignored as i32
     }
 }
 
@@ -649,7 +842,7 @@ pub(crate) fn mr_plat(env: &mut Environment, code: u32, param: u32) -> i32 {
                 MrResult::Failed as i32
             }
         }
-        MR_CONNECT => MrResult::Success as i32,
+        MR_CONNECT => crate::mythroad::network::mr_get_socket_state(env, param as i32),
         MR_SET_SOCTIME => MrResult::Ignored as i32,
         MR_GET_RAND => {
             let Ok(limit) = i32::try_from(param) else {
@@ -678,7 +871,7 @@ pub(crate) fn mr_plat(env: &mut Environment, code: u32, param: u32) -> i32 {
             MrResult::Success as i32
         }
         MR_SET_KEY_END => MrResult::Success as i32,
-        MR_WIFI_AVAILABLE => MrResult::Ignored as i32,
+        MR_WIFI_AVAILABLE => MrResult::Success as i32,
         MR_USE_WIFI => MrResult::Success as i32,
         MR_SMS_PROMPT => MrResult::Success as i32,
         MR_MSDC_STATUS => MrMsdcStatus::Ok as i32,
@@ -1798,8 +1991,7 @@ fn yield_for_overdue_timer(env: &mut Environment) -> CallResult<()> {
     {
         return Ok(());
     }
-    let now = mr_get_time(env);
-    if now.wrapping_sub(env.mythroad.state.mr_timer_start_time) >= interval {
+    if env.mythroad.state.timer_is_due(env) {
         env.sleep(std::time::Duration::from_millis(1))?;
     }
     Ok(())
@@ -1811,8 +2003,7 @@ pub(crate) fn mr_timer(env: &mut Environment) -> CallResult<i32> {
             return Ok(MrResult::Ignored as i32);
         }
 
-        let elapsed = mr_get_time(env).wrapping_sub(env.mythroad.state.mr_timer_start_time);
-        if elapsed < env.mythroad.state.mr_timer_interval {
+        if !env.mythroad.state.timer_is_due(env) {
             return Ok(MrResult::Waiting as i32);
         }
 
@@ -1820,6 +2011,7 @@ pub(crate) fn mr_timer(env: &mut Environment) -> CallResult<i32> {
             .state
             .mr_timer_state
             .set(&mut env.mem, MrTimerState::Idle as u32);
+        env.mythroad.state.mr_timer_arm_nanos = None;
 
         let mr_state = env.mythroad.state.mr_state.get(&env.mem);
         let timer_runs_while_paused = env.mythroad.state.mr_timer_run_without_pause.get(&env.mem) != 0;
@@ -2096,6 +2288,7 @@ fn mr_intra_start(env: &mut Environment, start_file_name: &str, entry: Option<&s
             .mr_timer_run_without_pause
             .set(&mut env.mem, 0);
         env.mythroad.state.mr_timer_start_time = env.sync_guest_time_millis();
+        env.mythroad.state.mr_timer_arm_nanos = None;
         env.mythroad.state.mr_timer_interval = 0;
         env.mythroad.state.bi.update(&mut env.mem, |bi| bi & 2);
         let app_info = read_current_package_app_info(env).unwrap_or_default();

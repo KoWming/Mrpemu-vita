@@ -35,8 +35,21 @@ static STORE_MEMORY_CACHE: Mutex<Option<HashMap<String, Arc<Vec<StoreItem>>>>> =
 
 #[cfg(target_os = "vita")]
 extern "C" {
+    fn mrp_net_init() -> std::os::raw::c_int;
     fn mrp_http_get(
         url: *const std::os::raw::c_char,
+        out_buf: *mut *mut std::os::raw::c_void,
+        out_len: *mut usize,
+        status_code: *mut std::os::raw::c_long,
+        err_buf: *mut std::os::raw::c_char,
+        err_len: usize,
+    ) -> std::os::raw::c_int;
+    fn mrp_http_post(
+        url: *const std::os::raw::c_char,
+        body: *const std::os::raw::c_void,
+        body_len: usize,
+        content_type: *const std::os::raw::c_char,
+        host_header: *const std::os::raw::c_char,
         out_buf: *mut *mut std::os::raw::c_void,
         out_len: *mut usize,
         status_code: *mut std::os::raw::c_long,
@@ -52,6 +65,19 @@ extern "C" {
         err_len: usize,
     ) -> std::os::raw::c_int;
     fn mrp_net_free(buf: *mut std::os::raw::c_void);
+}
+
+/// Initialize the PS Vita network stack (`SceNet` + `SceNetCtl`) so both libcurl
+/// and Mythroad guest TCP/DNS sockets work even before opening the online store.
+pub fn ensure_vita_net_init() -> Result<(), String> {
+    #[cfg(target_os = "vita")]
+    {
+        let rc = unsafe { mrp_net_init() };
+        if rc != 0 {
+            return Err(format!("PS Vita 网络初始化失败 ({rc})"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "vita")]
@@ -114,6 +140,197 @@ pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
         return Err("empty response".into());
     }
     Ok(output.stdout)
+}
+
+#[cfg(target_os = "vita")]
+pub fn http_post_binary(
+    url: &str,
+    content_type: &str,
+    host_header: Option<&str>,
+    body: &[u8],
+) -> Result<Vec<u8>, String> {
+    use std::ffi::CString;
+
+    let url_c = CString::new(url).map_err(|e| e.to_string())?;
+    let ct_c = CString::new(content_type).map_err(|e| e.to_string())?;
+    let host_c = host_header
+        .map(CString::new)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let mut out_buf: *mut std::os::raw::c_void = std::ptr::null_mut();
+    let mut out_len: usize = 0;
+    let mut status_code: std::os::raw::c_long = 0;
+    let mut err_buf = [0u8; 256];
+
+    let ret = unsafe {
+        mrp_http_post(
+            url_c.as_ptr(),
+            body.as_ptr() as *const std::os::raw::c_void,
+            body.len(),
+            ct_c.as_ptr(),
+            host_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            &mut out_buf,
+            &mut out_len,
+            &mut status_code,
+            err_buf.as_mut_ptr() as *mut _,
+            err_buf.len(),
+        )
+    };
+
+    if ret != 0 {
+        let err_msg = std::str::from_utf8(&err_buf)
+            .unwrap_or("")
+            .trim_matches('\0')
+            .trim();
+        return Err(if err_msg.is_empty() {
+            format!("HTTP POST failed ({ret})")
+        } else {
+            err_msg.to_owned()
+        });
+    }
+
+    if out_buf.is_null() || out_len == 0 {
+        if !out_buf.is_null() {
+            unsafe { mrp_net_free(out_buf) };
+        }
+        return Err("empty HTTP response".into());
+    }
+
+    let bytes = unsafe { std::slice::from_raw_parts(out_buf as *const u8, out_len).to_vec() };
+    unsafe { mrp_net_free(out_buf) };
+    decompress_gzip_if_needed(&bytes)
+}
+
+#[cfg(not(target_os = "vita"))]
+pub fn http_post_binary(
+    url: &str,
+    content_type: &str,
+    host_header: Option<&str>,
+    body: &[u8],
+) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("仅支持 http:// 协议地址: {url}"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (
+            h,
+            p.parse::<u16>()
+                .map_err(|_| format!("HTTP 端口无效: {p}"))?,
+        ),
+        None => (authority, 80u16),
+    };
+    if host.is_empty() || port == 0 {
+        return Err(format!("HTTP 地址无效: {url}"));
+    }
+
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS 解析 {host}:{port} 失败: {e}"))?
+        .collect();
+    let target = addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .ok_or_else(|| format!("未解析到服务器地址: {host}:{port}"))?;
+
+    let mut stream = TcpStream::connect_timeout(&target, Duration::from_secs(8))
+        .map_err(|e| format!("连接 {target} 失败: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let effective_host = host_header.unwrap_or(authority);
+    let req_head = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {effective_host}\r\n\
+         User-Agent: Apache-HttpClient/UNAVAILABLE (java 1.4)\r\n\
+         Accept: */*\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Connection: Close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(req_head.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("发送 HTTP 请求失败: {e}"))?;
+
+    let mut raw = Vec::with_capacity(512);
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("读取 HTTP 响应失败: {e}"))?;
+
+    let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("HTTP 响应缺少头部边界".into());
+    };
+    let head_str = String::from_utf8_lossy(&raw[..hdr_end]);
+    let mut lines = head_str.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("HTTP 状态行无效: {status_line}"))?;
+    if !(200..300).contains(&status_code) {
+        return Err(format!("HTTP 状态码异常: {status_code}"));
+    }
+
+    let is_chunked = lines.any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let payload_slice = &raw[hdr_end + 4..];
+    let payload = if is_chunked {
+        decode_http_chunked(payload_slice)?
+    } else {
+        payload_slice.to_vec()
+    };
+    if payload.is_empty() {
+        return Err("HTTP 响应体为空".into());
+    }
+    decompress_gzip_if_needed(&payload)
+}
+
+#[cfg(not(target_os = "vita"))]
+fn decode_http_chunked(mut src: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(crlf) = src.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_hex = std::str::from_utf8(&src[..crlf])
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len =
+            usize::from_str_radix(size_hex, 16).map_err(|_| "chunked 长度解析失败".to_owned())?;
+        src = &src[crlf + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if src.len() < chunk_len {
+            return Err("chunked 响应截断".into());
+        }
+        out.extend_from_slice(&src[..chunk_len]);
+        src = &src[chunk_len..];
+        if src.starts_with(b"\r\n") {
+            src = &src[2..];
+        }
+    }
+    Ok(out)
 }
 
 fn decompress_gzip_if_needed(bytes: &[u8]) -> Result<Vec<u8>, String> {
@@ -741,7 +958,7 @@ pub fn download_mrp_file(url: &str, dest_dir: &Path, filename: &str) -> Result<P
         } else if url.starts_with("http://flymrp.zixing.fun/blob") {
             mirrors.push(url.replace("http://flymrp.zixing.fun/blob", "https://mrpstore.gddhy.net"));
         }
-        if url.starts_with("http://") {
+        if url.starts_with("http://") && !url.contains(":80/") {
             mirrors.push(url.replacen("http://", "https://", 1));
         }
         mirrors

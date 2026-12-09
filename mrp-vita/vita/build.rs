@@ -9,7 +9,7 @@ fn main() {
             std::fs::read_to_string(ver_path).ok()
         })
         .map(|s| s.trim().trim_start_matches('v').to_owned())
-        .unwrap_or_else(|| "01.20".to_owned());
+        .unwrap_or_else(|| "01.30".to_owned());
     println!("cargo:rustc-env=MRP_APP_VER={app_ver}");
     println!("cargo:rustc-env=MRP_BUILD_PROFILE={}",std::env::var("PROFILE").unwrap());
     println!("cargo:rustc-env=MRP_OPT_LEVEL={}",std::env::var("OPT_LEVEL").unwrap());
@@ -22,6 +22,7 @@ fn main() {
         println!("cargo:rustc-link-lib=z");
         println!("cargo:rustc-link-lib=zstd");
         println!("cargo:rustc-link-lib=pthread");
+        println!("cargo:rustc-link-lib=SceCommonDialog_stub");
         println!("cargo:rustc-link-arg-bin=mrp-vita-native=-Wl,--undefined=sceUserMainThreadStackSize");
         // The SDK's active armvita linker script honors this before aligning
         // the next load segment. Reserve space for vita-elf-create metadata;

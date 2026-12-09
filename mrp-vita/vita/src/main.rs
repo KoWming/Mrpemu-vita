@@ -1,7 +1,8 @@
 //! Development entry. Bundle files must be produced by the PocketJS Vita compiler.
 use mrp_vita_host::{catalog::Catalog, session::SessionManager, control::{Command,Phase},
+    ime::{self, ImeOwner},
     interaction::{InteractionRouter,InteractionLayout,LeftStickDpad,TouchContact,WingAction},menu_input::{MenuInputGate,menu_buttons}};
-use mrp_vita_native::{GameTexture,compose_latest};
+use mrp_vita_native::{GameTexture,compose_latest_with_dialog};
 use mrp_vita_host::diagnostics::{self,record};
 use pocketjs_vita::{Runtime,input};
 use std::{cell::RefCell,rc::Rc,sync::Arc,time::Duration};
@@ -215,6 +216,23 @@ unsafe fn run()->Result<(),String> {
 
     let session=Rc::new(RefCell::new(SessionManager::new(Catalog::scan_fast_open(root)?)));
     record(&format!("catalog loaded: {} games", session.borrow().games().len()));
+    // Pre-initialize PS Vita SceNet / SceNetCtl on Core 2 so MopO ESB and online
+    // MRP games can immediately open TCP sockets without blocking Core 0 startup.
+    let _ = std::thread::Builder::new()
+        .name("mrp-net-init".into())
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            unsafe {
+                let thid = vitasdk_sys::sceKernelGetThreadId();
+                let _ = vitasdk_sys::sceKernelChangeThreadCpuAffinityMask(thid, 0x0004_0000);
+                let _ = vitasdk_sys::sceKernelChangeThreadPriority(thid, 150);
+            }
+            if let Err(e) = mrp_vita_host::store::ensure_vita_net_init() {
+                record(&format!("background SceNet init deferred/failed: {e}"));
+            } else {
+                record("background SceNet init ready");
+            }
+        });
     for font in ["gb12.uc2","gb16.uc2"] {
         let path=format!("{root}/system/{font}");
         record(&format!("font {path}: {:?}",std::fs::metadata(&path).map(|m|m.len())));
@@ -231,7 +249,7 @@ unsafe fn run()->Result<(),String> {
         runtime.shutdown(); return Err(e);
     }
     let mut texture=GameTexture::default();
-    texture.set_point_filter(mrp_vita_host::settings::is_point_filter());
+    texture.set_filter(mrp_vita_host::settings::get_screen_filter());
     let eval_result = (|| -> Result<(), String> {
         let eval_t0 = std::time::Instant::now();
         let mut js_read_ms = 0u128;
@@ -290,9 +308,68 @@ unsafe fn run()->Result<(),String> {
         let mut last_ui_refresh = std::time::Instant::now();
         let mut last_wing_press_mask: u32 = 0;
         let mut wing_feedback = mrp_vita_host::wing_feedback::WingFeedback::default();
+        let mut ime_owner = ImeOwner::None;
+        let mut last_power_tick = std::time::Instant::now();
         loop {
             let frame_start=std::time::Instant::now();
             session.borrow_mut().tick();
+            // Prevent PS Vita auto-suspend only during active gameplay/loading or foreground
+            // MopO online play, letting the console auto-suspend normally in Gallery/Lobby.
+            if session.borrow().should_prevent_auto_suspend()
+                && last_power_tick.elapsed() >= Duration::from_secs(15)
+            {
+                extern "C" {
+                    fn sceKernelPowerTick(type_: u32) -> i32;
+                }
+                const SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND: u32 = 1;
+                let _ = sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
+                last_power_tick = std::time::Instant::now();
+            }
+            if ime::take_guest_cancel_requested() && ime_owner == ImeOwner::Guest {
+                ime::vita_ffi::close();
+                ime_owner = ImeOwner::None;
+                menu_gate.invalidate();
+            }
+            if ime_owner == ImeOwner::None {
+                if let Some(req) = ime::take_pending_request() {
+                    match ime::vita_ffi::open(&req.title, &req.initial, req.max_len, req.password) {
+                        Ok(()) => {
+                            ime_owner = req.owner;
+                            menu_gate.invalidate();
+                            left_stick.reset();
+                        }
+                        Err(err) => {
+                            record(&format!("IME open failed: {err}"));
+                            if req.owner == ImeOwner::Ui {
+                                ime::finish_ui_ime(false, String::new());
+                                ui_settle_frames = 2;
+                            }
+                        }
+                    }
+                }
+            } else if let Some(outcome) = ime::vita_ffi::poll() {
+                let finished_owner = ime_owner;
+                ime_owner = ImeOwner::None;
+                match (finished_owner, outcome) {
+                    (ImeOwner::Ui, Some(text)) => {
+                        ime::finish_ui_ime(true, text);
+                        ui_settle_frames = 2;
+                    }
+                    (ImeOwner::Ui, None) => {
+                        ime::finish_ui_ime(false, String::new());
+                        ui_settle_frames = 2;
+                    }
+                    (ImeOwner::Guest, Some(text)) => {
+                        session.borrow_mut().send_guest_ime_result(true, &text);
+                    }
+                    (ImeOwner::Guest, None) => {
+                        session.borrow_mut().send_guest_ime_result(false, "");
+                    }
+                    _ => {}
+                }
+                menu_gate.invalidate();
+            }
+            let ime_active = ime_owner != ImeOwner::None;
             let state_changed = session.borrow().state() != &logged_state;
             if state_changed {
                 let current=session.borrow().state().clone();
@@ -322,21 +399,21 @@ unsafe fn run()->Result<(),String> {
                 heartbeat=std::time::Instant::now();
             }
             let pad=input::read();
-            let wanted_point = mrp_vita_host::settings::is_point_filter();
-            if texture.is_point_filter() != wanted_point {
-                texture.set_point_filter(wanted_point);
+            let wanted_filter = mrp_vita_host::settings::get_screen_filter();
+            if texture.filter() != wanted_filter {
+                texture.set_filter(wanted_filter);
             }
-            let filter_chord = (pad.buttons & (0x100 | 0x200 | 0x1000)) == (0x100 | 0x200 | 0x1000);
+            let filter_chord = !ime_active && (pad.buttons & (0x100 | 0x200 | 0x1000)) == (0x100 | 0x200 | 0x1000);
             let prev_chord = (last_buttons & (0x100 | 0x200 | 0x1000)) == (0x100 | 0x200 | 0x1000);
             if filter_chord && !prev_chord {
-                let is_point = texture.toggle_filter();
+                let next_filter = texture.cycle_filter();
                 let mut s = mrp_vita_host::settings::get_current_settings();
-                s.filter = if is_point { "point".into() } else { "linear".into() };
+                s.filter = next_filter.as_str().into();
                 let _ = session.borrow_mut().save_settings(&s);
                 ui_settle_frames = 2;
-                record(&format!("display texture filter toggled: {}", if is_point { "point (pixel-perfect nearest neighbor)" } else { "linear (smooth bilinear)" }));
+                record(&format!("display screen filter cycled: {} ({})", next_filter.as_str(), next_filter.label_zh()));
             }
-            let scale_chord = (pad.buttons & (0x100 | 0x200 | 0x8000)) == (0x100 | 0x200 | 0x8000);
+            let scale_chord = !ime_active && (pad.buttons & (0x100 | 0x200 | 0x8000)) == (0x100 | 0x200 | 0x8000);
             let prev_scale_chord = (last_buttons & (0x100 | 0x200 | 0x8000)) == (0x100 | 0x200 | 0x8000);
             if scale_chord && !prev_scale_chord {
                 let new_mode = router.toggle_scale_mode();
@@ -372,12 +449,12 @@ unsafe fn run()->Result<(),String> {
             );
             let stick_dpad = left_stick.update(pad.lx, pad.ly);
             let routed_buttons = pad.buttons | stick_dpad;
-            let output=router.update(phase==Phase::Running && !menu_requested,routed_buttons,&contacts,guest_dimensions);
+            let output=router.update(phase==Phase::Running && !menu_requested && !ime_active,routed_buttons,&contacts,guest_dimensions);
             // Native owns every press and touch. Feedback observes the routed
             // key union, including physical buttons, without adding guest edges.
             // Per-key minimums keep rapid taps visible; only mask changes wake JS.
             let visual_wing_mask = wing_feedback.update(
-                phase == Phase::Running && !menu_requested,
+                phase == Phase::Running && !menu_requested && !ime_active,
                 output.held_key_mask,
                 output.wing_touch_mask,
                 std::time::Instant::now(),
@@ -429,17 +506,19 @@ unsafe fn run()->Result<(),String> {
             let show_menu=phase!=Phase::Running;
             last_phase=phase;
             let analog_neutral=pad.lx.abs_diff(128)<32 && pad.ly.abs_diff(128)<32;
-            let ui_allowed=menu_gate.update(show_menu,pad.buttons,touches.packed().len(),analog_neutral);
+            let ui_allowed = !ime_active
+                && menu_gate.update(show_menu, pad.buttons, touches.packed().len(), analog_neutral);
             let ui_interval = if mrp_vita_host::settings::should_show_fps() {
                 Duration::from_millis(250)
             } else {
                 Duration::from_millis(500)
             };
-            let run_ui_frame = show_menu
-                || ui_allowed
-                || state_changed
-                || ui_settle_frames > 0
-                || last_ui_refresh.elapsed() >= ui_interval;
+            let run_ui_frame = !ime_active
+                && (show_menu
+                    || ui_allowed
+                    || state_changed
+                    || ui_settle_frames > 0
+                    || last_ui_refresh.elapsed() >= ui_interval);
             let ui_start=std::time::Instant::now();
             if run_ui_frame {
                 runtime.frame_with_input(if ui_allowed {menu_buttons(routed_buttons) as i32}else{0},
@@ -450,14 +529,19 @@ unsafe fn run()->Result<(),String> {
                 ui_settle_frames = ui_settle_frames.saturating_sub(1);
             }
             let ui_time=ui_start.elapsed();
+            let live_filter = mrp_vita_host::settings::get_screen_filter();
+            if texture.filter() != live_filter {
+                texture.set_filter(live_filter);
+            }
             let compose_start=std::time::Instant::now();
             let show_game = phase == Phase::Running || phase == Phase::Paused;
-            let (has_frame, upload_time)=compose_latest(
+            let (has_frame, upload_time)=compose_latest_with_dialog(
                 &mut runtime,
                 &mut texture,
                 || session.borrow().take_frame(),
                 &layout,
                 show_game,
+                ime_active,
             )?;
             metrics.sample(has_frame,ui_time,upload_time,compose_start.elapsed(),frame_start.elapsed());
             if perf_start.elapsed()>=Duration::from_secs(5) {
@@ -470,9 +554,13 @@ unsafe fn run()->Result<(),String> {
     });
     // Reap before tearing down the context and GPU. Stop propagation is bounded
     // by CPU batches but synchronous host I/O can still delay it.
+    if ime::vita_ffi::is_open() {
+        ime::vita_ffi::close();
+    }
     if session.borrow().state().phase!=Phase::Idle {
         let _=session.borrow_mut().command(Command::Stop {});
     }
+    session.borrow_mut().request_stop_all();
     let exit_deadline = std::time::Instant::now() + Duration::from_millis(1500);
     while session.borrow().has_worker() && std::time::Instant::now() < exit_deadline {
         session.borrow_mut().tick();

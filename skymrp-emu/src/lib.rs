@@ -39,6 +39,7 @@ mod runtime_profile;
 pub use runtime_profile::RuntimeProfile;
 mod stack;
 mod syscall;
+pub mod t9_pinyin;
 mod transition_trace;
 #[cfg(not(feature = "embedded"))]
 mod window;
@@ -61,7 +62,10 @@ pub use fs::{
     warm_host_dir_cache, warm_mrp_header_cache_ram_only,
 };
 #[cfg(feature = "embedded")]
-pub use hosted::{run_hosted, Host, RunOutcome};
+pub use hosted::{
+    run_hosted, EsbSendPacket, Host, RunOutcome, StartMrpDepend, StartMrpParam,
+    START_MRP_MAX_DEPENDS, START_MRP_PARAM_LEN,
+};
 #[cfg(feature = "embedded")]
 pub use log::set_log_sink;
 #[cfg(feature = "embedded")]

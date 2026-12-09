@@ -30,6 +30,7 @@ impl Window {
 
     pub fn runtime_profiling_enabled(&self) -> bool { self.host.runtime_profiling_enabled() }
     pub fn jit_enabled(&self) -> bool { self.host.jit_enabled() }
+    pub fn strict_live_clock(&self) -> bool { self.host.strict_live_clock() }
     pub fn on_jit_report(&mut self, report: &str, final_sample: bool) { self.host.on_jit_report(report, final_sample); }
     pub fn on_svc_hotspots(&mut self, summary: &str, final_sample: bool) { self.host.on_svc_hotspots(summary, final_sample); }
 
@@ -92,6 +93,42 @@ impl Window {
     }
     pub fn start_text_input(&self) {}
     pub fn stop_text_input(&self) {}
+    pub fn notify_text_input_started(
+        &mut self,
+        title: &str,
+        initial: &str,
+        input_type: i32,
+        max_len: usize,
+    ) {
+        self.host.on_text_input_started(title, initial, input_type, max_len);
+    }
+    pub fn notify_text_input_stopped(&mut self) {
+        self.host.on_text_input_stopped();
+    }
+    pub fn take_esb_send_packet(&mut self) -> Option<crate::hosted::EsbSendPacket> {
+        self.host.take_esb_send_packet()
+    }
+    pub fn on_esb_state_change(&mut self, state: u8) {
+        self.host.on_esb_state_change(state);
+    }
+    pub fn on_esb_receive_message(&mut self, mod_id: i32, data: &[u8]) {
+        self.host.on_esb_receive_message(mod_id, data);
+    }
+    pub fn on_esb_send_result(&mut self, mod_id: i32, success: bool, seq_id: i32) {
+        self.host.on_esb_send_result(mod_id, success, seq_id);
+    }
+    pub fn on_esb_main_ext_state_change(&mut self, state: u8) {
+        self.host.on_esb_main_ext_state_change(state);
+    }
+    pub fn get_start_mrp_param(&mut self, ext_id: i32) -> Option<crate::hosted::StartMrpParam> {
+        self.host.get_start_mrp_param(ext_id)
+    }
+    pub fn on_return_entry_ui(&mut self, code: i32) {
+        self.host.on_return_entry_ui(code);
+    }
+    pub fn on_start_mrp_error(&mut self) {
+        self.host.on_start_mrp_error();
+    }
     pub fn set_text_input_rect(&self, _: i32, _: i32, _: u32, _: u32) {}
     pub fn clipboard_text(&self) -> Option<String> { Some(self.clipboard.borrow().clone()) }
     pub fn set_clipboard_text(&self, text: &str) { *self.clipboard.borrow_mut() = text.to_owned(); }

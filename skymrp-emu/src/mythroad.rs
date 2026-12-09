@@ -231,12 +231,15 @@ unsafe impl SafeRead for MrUserInfo {}
 
 impl Default for MrUserInfo {
     fn default() -> Self {
+        // Matches official Android `冒泡社区.apk` (`libmrpoid.so` `mr_getUserInfo` @ 0xde9c):
+        // default manufactory="skymp", handset type="mopo", ver=0x06065c76 (101080182),
+        // and China Mobile IMSI prefix 46002 matching `mr_getNetworkID() == 0`.
         Self {
             imei: *b"864086040622841\0",
-            imsi: *b"460019707327302\0",
-            manufactory: *b"SkyMRP\0\0",
-            r#type: *b"SkyMRP\0\0",
-            ver: make_plat_version(1, 8, 0, 18, 0),
+            imsi: *b"460029707327302\0",
+            manufactory: *b"skymp\0\0\0",
+            r#type: *b"mopo\0\0\0\0",
+            ver: 0x0606_5c76,
             spare: [0; 12],
         }
     }
@@ -480,37 +483,43 @@ impl MrHeap {
         MutVoidPtr::null()
     }
 
-    pub fn free(&mut self, mem: &mut Memory, ptr: MutVoidPtr, len: u32) {
+    pub fn free(&mut self, mem: &mut Memory, ptr: MutVoidPtr, len: u32) -> bool {
         let Some(len) = Self::aligned_size(len) else {
             log!("Mythroad: mr_free size overflow");
-            return;
+            return false;
         };
         if ptr.is_null() || len == 0 || self.allocator.is_none() {
-            return;
+            return false;
         }
 
         let base = self.mem_base.get(mem).to_bits();
         let heap_end = self.mem_end.get(mem).to_bits();
         let Some(heap_len) = heap_end.checked_sub(base).filter(|&len| len > 0) else {
             log!("Mythroad: mr_free invalid heap span ({base:#x}..{heap_end:#x})");
-            return;
+            return false;
         };
         if heap_end > crate::mem::LINEAR_MEMORY_SIZE {
             log!("Mythroad: mr_free heap exceeds linear memory");
-            return;
+            return false;
         }
         let ptr_bits = ptr.to_bits();
         let Some(offset) = ptr_bits.checked_sub(base) else {
             log_dbg!("Mythroad: mr_free address is below LG_mem_base ({ptr_bits:#x} < {base:#x})");
-            return;
+            return false;
         };
+        if offset & (Self::FREE_BLOCK_SIZE - 1) != 0 {
+            log!(
+                "Mythroad: mr_free ignored unaligned pointer (ptr={ptr_bits:#x}, base={base:#x}, offset={offset:#x}, len={len:#x})"
+            );
+            return false;
+        }
         let Some(block_end) = offset.checked_add(len) else {
             log!("Mythroad: mr_free range overflow");
-            return;
+            return false;
         };
         if offset >= heap_len || block_end > heap_len {
             log!("Mythroad: mr_free range is outside the heap");
-            return;
+            return false;
         }
 
         let mut previous_ptr = self.mem_free;
@@ -537,11 +546,11 @@ impl MrHeap {
                 let Some(next) = Self::read_free_block_slice(heap_slice, heap_len, next_offset)
                 else {
                     log!("Mythroad: mr_free found a corrupted free list");
-                    return;
+                    return false;
                 };
                 if next.next <= next_offset {
                     log!("Mythroad: mr_free detected non-monotonic free list ({next_offset:#x} -> {:#x})", next.next);
-                    return;
+                    return false;
                 }
                 previous_ptr = MutPtr::from_bits(base + next_offset);
                 previous = next;
@@ -554,14 +563,14 @@ impl MrHeap {
                 || (next_offset < heap_len && next_offset == offset)
             {
                 log_dbg!("Mythroad: mr_free found an invalid or already free block (offset={offset:#x})");
-                return;
+                return false;
             }
 
             if next_offset < heap_len {
                 let Some(next) = Self::read_free_block_slice(heap_slice, heap_len, next_offset)
                 else {
                     log!("Mythroad: mr_free found a corrupted next block");
-                    return;
+                    return false;
                 };
                 Some(next)
             } else {
@@ -572,16 +581,16 @@ impl MrHeap {
         if let Some(previous_offset) = previous_offset {
             let Some(previous_end) = previous_offset.checked_add(previous.len) else {
                 log!("Mythroad: mr_free found a corrupted previous block");
-                return;
+                return false;
             };
             if previous_end > offset {
                 log!("Mythroad: mr_free overlaps the previous free block");
-                return;
+                return false;
             }
         }
         if next_offset < heap_len && block_end > next_offset {
             log!("Mythroad: mr_free overlaps the next free block");
-            return;
+            return false;
         }
 
         let (free_ptr, mut free_block) = if previous_offset
@@ -617,6 +626,7 @@ impl MrHeap {
             .saturating_add(len as i32)
             .min(max_left);
         self.mem_left.set(mem, left);
+        true
     }
 
     fn aligned_size(len: GuestUSize) -> Option<GuestUSize> {
@@ -720,6 +730,30 @@ mod mr_heap_tests {
 
         assert_eq!(heap.malloc(&mut mem, 16).to_bits(), base + offset);
     }
+
+    #[test]
+    fn rejects_unaligned_rom_string_free_inside_large_heap() {
+        let mut mem = Memory::new();
+        let mut heap = MrHeap::new(&mut mem);
+        let (base, _size) = heap.create_with_len(&mut mem, 8 * 1024 * 1024).unwrap();
+
+        // Simulate a giant contiguous allocation (like `gwysns`'s 7.85 MiB slab)
+        // containing an embedded `.ext` whose static string `"1"` at +0x3f380 is
+        // preceded by `">Hp\0"` (`0x0070_483e` ≈ 7.02 MiB) at unaligned offset +0x3f37c.
+        let slab = heap.malloc(&mut mem, 0x007d_8af4);
+        assert_eq!(slab.to_bits(), base);
+        let bogus_ptr = MutPtr::<u32>::from_bits(base + 0x3f37c);
+        mem.write(bogus_ptr, 0x0070_483eu32);
+        mem.write(bogus_ptr + 1, 0x0000_0031u32);
+        let left_before = heap.mem_left.get(&mem);
+        let head_before = mem.read(heap.mem_free);
+
+        assert!(!heap.free(&mut mem, bogus_ptr.cast_void(), 0x0070_4842));
+        assert_eq!(heap.mem_left.get(&mem), left_before);
+        assert_eq!(mem.read(heap.mem_free), head_before);
+        assert_eq!(mem.read(bogus_ptr), 0x0070_483eu32);
+        assert_eq!(mem.read(bogus_ptr + 1), 0x0000_0031u32);
+    }
 }
 
 pub struct State {
@@ -729,6 +763,7 @@ pub struct State {
     pub mr_state: GuestVar<u32>,
     pub mr_timer_state: GuestVar<u32>,
     pub mr_timer_start_time: u32,
+    pub mr_timer_arm_nanos: Option<u128>,
     pub mr_timer_interval: u32,
     pub mr_c_function_load: GuestFunction,
     pub mr_event_function: GuestFunction,
@@ -766,6 +801,7 @@ pub struct State {
     pub dsm_word_info: GuestVar<i32>,
     pub dsm_switch_path_buf: MutPtr<u8>,
     pub dsm_disk_info: GuestVar<DsmDiskInfo>,
+    pub start_mrp_param_buf: MutPtr<u8>,
     pub mr_bitmap: MutPtr<MrBitmap>,
     pub mr_tile: MutPtr<MrTile>,
     pub mr_map: MutPtr<MutPtr<i16>>,
@@ -826,6 +862,7 @@ impl State {
         let dsm_switch_path_buf =
             alloc_array(mem, (dsm::DSM_MAX_FILE_LEN + 10).try_into().unwrap());
         let dsm_disk_info = GuestVar::new(mem, DsmDiskInfo::default());
+        let start_mrp_param_buf = alloc_array(mem, 1868);
         let mr_bitmap = alloc_array(mem, BITMAPMAX + 1);
         let mr_tile = alloc_array(mem, TILEMAX);
         let mr_map = alloc_array(mem, TILEMAX);
@@ -871,6 +908,7 @@ impl State {
             mr_state,
             mr_timer_state,
             mr_timer_start_time,
+            mr_timer_arm_nanos: None,
             mr_timer_interval,
             mr_c_function_load,
             mr_event_function,
@@ -906,6 +944,7 @@ impl State {
             dsm_word_info,
             dsm_switch_path_buf,
             dsm_disk_info,
+            start_mrp_param_buf,
             mr_bitmap,
             mr_tile,
             mr_map,
@@ -918,6 +957,27 @@ impl State {
             mr_exit_cb_data,
             mr_updcrc,
             network,
+        }
+    }
+
+    /// Return remaining virtual nanoseconds until the active `mr_timerStart` deadline,
+    /// or `None` if `mr_timer_start_time` was manually overridden outside `mr_timer_start`
+    /// (such as in synthetic millisecond unit tests).
+    pub(crate) fn timer_remaining_nanos(&self, env: &Environment) -> Option<u128> {
+        let arm_nanos = self.mr_timer_arm_nanos?;
+        if ((arm_nanos / 1_000_000) as u32) != self.mr_timer_start_time {
+            return None;
+        }
+        let target_nanos = u128::from(self.mr_timer_interval).saturating_mul(1_000_000);
+        let elapsed_nanos = env.current_time_nanos().saturating_sub(arm_nanos);
+        Some(target_nanos.saturating_sub(elapsed_nanos))
+    }
+
+    pub(crate) fn timer_is_due(&self, env: &Environment) -> bool {
+        if let Some(remaining) = self.timer_remaining_nanos(env) {
+            remaining == 0
+        } else {
+            dsm::mr_get_time(env).wrapping_sub(self.mr_timer_start_time) >= self.mr_timer_interval
         }
     }
 }
@@ -1033,10 +1093,9 @@ pub(crate) fn mr_free(env: &mut Environment, p: MutVoidPtr, len: u32) {
             }
         }
     }
-    if len > 0 {
+    if env.mythroad.state.heap.free(&mut env.mem, p, len) && len > 0 {
         env.cpu.invalidate_if_code(&mut env.mem, p.to_bits(), len);
     }
-    env.mythroad.state.heap.free(&mut env.mem, p, len);
 }
 
 pub(crate) fn mr_realloc(
@@ -1481,7 +1540,9 @@ fn mr_mem_free(env: &mut Environment, mem: MutPtr<u8>, len: u32) -> i32 {
 pub(crate) fn mr_timer_start(env: &mut Environment, interval: u16) -> i32 {
     log_dbg!("Mythroad: mr_timerStart(t={interval})");
 
-    env.mythroad.state.mr_timer_start_time = env.sync_guest_time_millis();
+    let (arm_nanos, start_ms) = env.sync_guest_time_nanos();
+    env.mythroad.state.mr_timer_start_time = start_ms;
+    env.mythroad.state.mr_timer_arm_nanos = Some(arm_nanos);
     env.mythroad.state.mr_timer_interval = interval.into();
     env.mythroad
         .state
@@ -1499,6 +1560,7 @@ pub(crate) fn mr_timer_stop(env: &mut Environment) -> i32 {
         .mr_timer_state
         .set(&mut env.mem, MrTimerState::Idle as u32);
     env.mythroad.state.mr_timer_interval = 0;
+    env.mythroad.state.mr_timer_arm_nanos = None;
     env.mythroad.state.mr_timer_start_time = env.sync_guest_time_millis();
 
     MrResult::Success as i32
@@ -1897,6 +1959,11 @@ fn mr_edit_create(
 
     let title = read_guest_wstr(env, title);
     let text = read_guest_wstr(env, text);
+    #[cfg(feature = "embedded")]
+    let (title_utf8, initial_utf8) = (
+        String::from_utf16_lossy(&title),
+        String::from_utf16_lossy(&text),
+    );
     let background = env
         .mem
         .bytes_at(screen_buf.cast::<u8>().cast_const(), screen_len)
@@ -1904,6 +1971,7 @@ fn mr_edit_create(
     let mut editbox = EditBox::new(
         title,
         text,
+        type_,
         max_units,
         screen_w as u32,
         screen_h as u32,
@@ -1919,6 +1987,9 @@ fn mr_edit_create(
     env.window.set_text_input_rect(x, y, width, height);
     env.window.set_virtual_keypad_visible(false);
     env.window.start_text_input();
+    #[cfg(feature = "embedded")]
+    env.window
+        .notify_text_input_started(&title_utf8, &initial_utf8, type_, max_units as usize);
     env.mythroad.editbox = Some(editbox);
     EDIT_HANDLE
 }
@@ -1974,6 +2045,8 @@ pub(crate) fn write_edit_text(env: &mut Environment, text: &[u16]) {
 fn clear_editbox(env: &mut Environment) {
     env.window.stop_text_input();
     if let Some(editbox) = env.mythroad.editbox.take() {
+        #[cfg(feature = "embedded")]
+        env.window.notify_text_input_stopped();
         env.window.set_virtual_keypad_visible(true);
         let (width, height) = editbox.size();
         env.window.refresh(editbox.background(), width, height);

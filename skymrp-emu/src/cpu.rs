@@ -469,7 +469,9 @@ impl Cpu {
     /// Set PC and the Thumb flag for executing a guest function. Note that this
     /// does not touch LR.
     pub fn branch(&mut self, new_pc: GuestFunction) {
-        self.set_reg(Self::PC, new_pc.addr_without_thumb_bit());
+        let pc = new_pc.addr_without_thumb_bit();
+        let aligned_pc = if new_pc.is_thumb() { pc } else { pc & !3 };
+        self.set_reg(Self::PC, aligned_pc);
         let cpsr_without_thumb = self.cpsr() & (!Self::CPSR_THUMB);
         self.set_cpsr(cpsr_without_thumb | ((new_pc.is_thumb() as u32) * Self::CPSR_THUMB))
     }

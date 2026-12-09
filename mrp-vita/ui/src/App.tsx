@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, Index, on, Show } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, For, Index, on, Show } from "solid-js";
 import { Screen, Text, View } from "@pocketjs/framework/components";
 import { focusNode } from "@pocketjs/framework/input";
 import { createGesture } from "@pocketjs/framework/gesture";
@@ -9,8 +9,11 @@ import { fitText, formatFileSize, gallerySlotIndex, isRunning, layout, problemTe
 import { createMenuRepeater, initialMenu, MENU_BUTTON, menuStep } from "./menu-input.ts";
 import { getInitialLetter, pinyinSortKey } from "./pinyin.ts";
 import { canonicalGallerySort, sortCatalogGames } from "./gallery-sort.ts";
+import { canonicalScreenFilter, SCREEN_FILTER_OPTIONS, stepScreenFilter } from "./screen-filter.ts";
 import { StoreView } from "./StoreView.tsx";
 import { SettingsView, DEFAULT_SETTINGS } from "./SettingsView.tsx";
+import { MopoView } from "./MopoView.tsx";
+import { computeStageVisibility, isMopoGameId, resolveMopoTransition } from "./mopo-ui.ts";
 import { UiIcon } from "./Icons.tsx";
 import { IndexClearPill, ListScrollbar, V34Canvas, V34Footer, V34SubHeader, V34Switch, type FooterItem } from "./UiChrome.tsx";
 import {
@@ -375,8 +378,17 @@ function RunningPanel(props: {
 
 export default function App() {
   const controller = createController();
-  const [state, setState] = createSignal(controller.refresh());
+  const initialUiState = controller.refresh();
+  const [state, setState] = createSignal(initialUiState);
   const [menu, setMenu] = createSignal(initialMenu());
+  const [everLaunched, setEverLaunched] = createSignal(
+    initialUiState.host?.phase === "loading"
+      || initialUiState.host?.phase === "running"
+      || initialUiState.host?.phase === "paused",
+  );
+  const [activeMopoSession, setActiveMopoSession] = createSignal(
+    isMopoGameId(initialUiState.host?.gameId),
+  );
   const [libView, setLibView] = createSignal<"gallery" | "grid">("gallery");
   const [galleryFocus, setGalleryFocus] = createSignal<"cards" | "dock">("cards");
   const [dockIndex, setDockIndex] = createSignal(0);
@@ -435,7 +447,34 @@ export default function App() {
 
   let frameButtons = 0;
   const touch = (action: () => void) => () => { if (frameButtons === 0) action(); };
-  const update = (next: ReturnType<typeof controller.snapshot>) => setState(next);
+  const update = (next: ReturnType<typeof controller.snapshot>) => {
+    const prevPhase = state().host?.phase;
+    const nextPhase = next.host?.phase;
+    const nextGameId = next.host?.gameId;
+    batch(() => {
+      if (nextPhase !== prevPhase || isMopoGameId(nextGameId)) {
+        const current = menu();
+        const transition = resolveMopoTransition({
+          prevPhase,
+          nextPhase,
+          nextGameId,
+          currentMenuMode: current.mode,
+          activeMopoSession: activeMopoSession(),
+        });
+        if (transition.everLaunched) setEverLaunched(true);
+        if (transition.activeMopoSession !== activeMopoSession()) {
+          setActiveMopoSession(transition.activeMopoSession);
+        }
+        if (
+          transition.menuMode !== current.mode
+          || (nextPhase !== prevPhase && (current.offset !== 0 || current.choice !== 0))
+        ) {
+          setMenu({ mode: transition.menuMode, offset: 0, choice: 0 });
+        }
+      }
+      setState(next);
+    });
+  };
   const refresh = (reload = false) => update(controller.refresh(reload));
   const send = (command: Command) => {
     if (command.type === "start") {
@@ -558,7 +597,13 @@ export default function App() {
     const id = host()?.gameId;
     return id ? indexedCatalog().byId.get(id) : undefined;
   });
-  const title = createMemo(() => activeGame()?.title ?? host()?.gameId ?? "尚未选择游戏");
+  const title = createMemo(() => {
+    const active = activeGame();
+    if (active) return active.title;
+    const gid = host()?.gameId;
+    if (gid && gid.startsWith("__mopo__:")) return gid.slice("__mopo__:".length);
+    return gid ?? "尚未选择游戏";
+  });
   const start = (): Command => {
     const target = selectedGame()?.id ?? selectedId() ?? "";
     return { type: "start", gameId: target };
@@ -585,13 +630,8 @@ export default function App() {
     select(list[wrapSelection(0, idx, list.length)].id);
   };
 
-  const [everLaunched, setEverLaunched] = createSignal(false);
-  createEffect(on(phase, p => {
-    if (p === "loading" || p === "running" || p === "paused") {
-      setEverLaunched(true);
-    }
-    const m = menu();
-    if (m.mode !== "list" || m.offset !== 0 || m.choice !== 0) setMenu(initialMenu());
+  const isMopoForeground = createMemo(() => activeMopoSession() || isMopoGameId(host()?.gameId));
+  createEffect(on(phase, () => {
     setShowAz(false);
     syncSettings();
     focusNode(null);
@@ -789,7 +829,7 @@ export default function App() {
       return;
     }
     focusNode(null);
-    if (menu().mode === "store" || menu().mode === "settings") {
+    if (menu().mode === "store" || menu().mode === "settings" || menu().mode === "mopo") {
       gridMomentum.stop();
       prevEdgeButtons = buttons;
       return;
@@ -820,6 +860,16 @@ export default function App() {
 
     // Paused & stop-confirm flow uses tested menuStep contract
     if (paused() || confirmStop()) {
+      if (paused() && !confirmStop()) {
+        if (pressed & MENU_BUTTON.l) {
+          saveQuickSettings({ filter: stepScreenFilter(currentSettings().filter, -1) });
+          return;
+        }
+        if (pressed & MENU_BUTTON.r) {
+          saveQuickSettings({ filter: stepScreenFilter(currentSettings().filter, 1) });
+          return;
+        }
+      }
       const result = menuStep(menu(), actions, {
         phase: state().host?.phase ?? "disconnected",
         selected: Math.max(0, index()),
@@ -859,6 +909,7 @@ export default function App() {
       if (slot === 0) openGridView();
       else if (slot === 1) openAzModal();
       else if (slot === 2) setMenu({ ...menu(), mode: "store" });
+      else if (slot === 3) setMenu({ ...menu(), mode: "mopo" });
       else setMenu({ ...menu(), mode: "settings" });
     };
 
@@ -874,11 +925,11 @@ export default function App() {
       }
       if (galleryFocus() === "dock") {
         if (actions & MENU_BUTTON.left) {
-          setDockIndex(i => (i + 3) % 4);
+          setDockIndex(i => (i + 4) % 5);
           return;
         }
         if (actions & MENU_BUTTON.right) {
-          setDockIndex(i => (i + 1) % 4);
+          setDockIndex(i => (i + 1) % 5);
           return;
         }
         if (pressed & (MENU_BUTTON.confirm | MENU_BUTTON.start)) {
@@ -927,11 +978,15 @@ export default function App() {
     }
   });
 
-  // Keep a single RunningPanel instance across Running and Paused so pressing
-  // SELECT toggles only the pause dialog instead of tearing down and rebuilding
-  // all ~90 side-wing nodes (previously a 212 ms frame spike).
-  const showGameStage = () => running() || (paused() && menuMode() !== "store" && menuMode() !== "settings");
-  const showLibrary = () => !running() && !paused() && menuMode() !== "store" && menuMode() !== "settings";
+  // Keep a single RunningPanel instance across Running, Paused, and Stopping so
+  // pressing SELECT or exiting a MopO game never tears down the stage or flashes Gallery.
+  const stageVisibility = createMemo(() => computeStageVisibility({
+    phase: phase(),
+    menuMode: menuMode(),
+    activeMopoSession: activeMopoSession(),
+  }));
+  const showGameStage = () => stageVisibility().showGameStage;
+  const showLibrary = () => stageVisibility().showLibrary;
 
   return (
     <Screen class="relative w-full h-full overflow-hidden" style={{ bgColor: "#00000000" }}>
@@ -1000,7 +1055,8 @@ export default function App() {
             onQuickFlip={delta => { setGalleryFocus("cards"); selectGalleryAt(cur() + delta); }}
             onOpenGrid={() => { setDockIndex(0); openGridView(); }}
             onOpenStore={() => { setDockIndex(2); setMenu({ ...menu(), mode: "store" }); }}
-            onOpenSettings={() => { setDockIndex(3); setMenu({ ...menu(), mode: "settings" }); }}
+            onOpenMopo={() => { setDockIndex(3); setMenu({ ...menu(), mode: "mopo" }); }}
+            onOpenSettings={() => { setDockIndex(4); setMenu({ ...menu(), mode: "settings" }); }}
             onOpenAz={() => { setDockIndex(1); openAzModal(); }}
             onApplyAz={() => applyAz()}
             onCloseAz={() => setShowAz(false)}
@@ -1052,8 +1108,19 @@ export default function App() {
           />
         </Show>
 
+        {/* 冒泡社区登录器 */}
+        <Show when={menuMode() === "mopo"}>
+          <MopoView
+            theme={currentSettings().theme}
+            onClose={() => {
+              syncSettings();
+              setMenu({ ...menu(), mode: "list" });
+            }}
+          />
+        </Show>
+
         {/* 浮层弹窗（A-Z 索引 / 暂停菜单 / 退出确认 / 错误提示） */}
-        <Show when={menuMode() !== "store" && menuMode() !== "settings"}>
+        <Show when={menuMode() !== "store" && menuMode() !== "settings" && menuMode() !== "mopo"}>
 
           {/* A-Z 首字母索引弹窗（底部留 24px 保留底栏） */}
           <Show when={showAz() && library()}>
@@ -1137,9 +1204,11 @@ export default function App() {
               onPress={touch(() => { if (canCommand(state(), { type: "resume" })) send({ type: "resume" }); })}
             >
               <View
+                focusable
+                onPress={() => {}}
                 class="flex-col gap-[10] shadow-lg"
                 style={{
-                  width: 248,
+                  width: 264,
                   paddingT: 14,
                   paddingB: 14,
                   paddingL: 16,
@@ -1156,8 +1225,8 @@ export default function App() {
                 </View>
 
                 <View class="flex-col gap-[8]" style={{ paddingT: 8, paddingB: 8, borderWidth: 0 }}>
-                  <View style={{ width: 214, height: 1, bgColor: th().hairline }} />
-                  <View class="flex-row items-center justify-between" style={{ width: 214 }}>
+                  <View style={{ width: 232, height: 1, bgColor: th().hairline }} />
+                  <View class="flex-row items-center justify-between" style={{ width: 232 }}>
                     <Text class="text-xs" style={{ textColor: th().ink }}>纯净黑边</Text>
                     <V34Switch
                       theme={th()}
@@ -1165,7 +1234,7 @@ export default function App() {
                       onToggle={touch(() => saveQuickSettings({ pureWings: !currentSettings().pureWings }))}
                     />
                   </View>
-                  <View class="flex-row items-center justify-between" style={{ width: 214 }}>
+                  <View class="flex-row items-center justify-between" style={{ width: 232 }}>
                     <Text class="text-xs" style={{ textColor: th().ink }}>显示 FPS</Text>
                     <V34Switch
                       theme={th()}
@@ -1173,20 +1242,41 @@ export default function App() {
                       onToggle={touch(() => saveQuickSettings({ showFps: !currentSettings().showFps }))}
                     />
                   </View>
-                  <View class="flex-row items-center justify-between" style={{ width: 214 }}>
-                    <Text class="text-xs" style={{ textColor: th().ink }}>纹理滤镜</Text>
+                  <View class="flex-row items-center justify-between" style={{ width: 232 }}>
+                    <View class="flex-row items-center gap-[3]">
+                      <Text class="text-xs" style={{ textColor: th().ink }}>滤镜</Text>
+                      <Text class="text-2xs" style={{ textColor: th().ink3 }}>L/R</Text>
+                    </View>
                     <View
-                      focusable
-                      onPress={touch(() => saveQuickSettings({ filter: currentSettings().filter === "point" ? "linear" : "point" }))}
-                      class="items-center justify-center"
-                      style={{ height: 18, paddingL: 8, paddingR: 8, radius: 5, bgColor: th().accent }}
+                      class="flex-row items-center gap-[2]"
+                      style={{ radius: 7, paddingT: 2, paddingB: 2, paddingL: 2, paddingR: 2, bgColor: th().wellBg }}
                     >
-                      <Text class="text-xs" style={{ textColor: "#ffffff" }}>
-                        {currentSettings().filter === "point" ? "点采" : "双线性"}
-                      </Text>
+                      <For each={SCREEN_FILTER_OPTIONS}>
+                        {opt => {
+                          const active = () => canonicalScreenFilter(currentSettings().filter) === opt.value;
+                          return (
+                            <View
+                              focusable
+                              onPress={touch(() => saveQuickSettings({ filter: opt.value }))}
+                              class="items-center justify-center"
+                              style={{
+                                height: 17,
+                                paddingL: 5,
+                                paddingR: 5,
+                                radius: 5,
+                                bgColor: active() ? th().accent : "#00000000",
+                              }}
+                            >
+                              <Text class="text-xs" style={{ textColor: active() ? "#ffffff" : th().ink2 }}>
+                                {opt.label}
+                              </Text>
+                            </View>
+                          );
+                        }}
+                      </For>
                     </View>
                   </View>
-                  <View class="flex-row items-center justify-between" style={{ width: 214 }}>
+                  <View class="flex-row items-center justify-between" style={{ width: 232 }}>
                     <Text class="text-xs" style={{ textColor: th().ink }}>侧翼反转</Text>
                     <V34Switch
                       theme={th()}
@@ -1194,10 +1284,10 @@ export default function App() {
                       onToggle={touch(() => saveQuickSettings({ keypadSide: currentSettings().keypadSide === "reverse" ? "normal" : "reverse" }))}
                     />
                   </View>
-                  <View style={{ width: 214, height: 1, bgColor: th().hairline }} />
+                  <View style={{ width: 232, height: 1, bgColor: th().hairline }} />
                 </View>
 
-                <View class="flex-row gap-[8]" style={{ width: 214 }}>
+                <View class="flex-row gap-[8]" style={{ width: 232 }}>
                   <View
                     focusable={canCommand(state(), { type: "stop" })}
                     onPress={touch(() => setMenu({ ...menu(), mode: "stop", choice: 0 }))}
@@ -1237,7 +1327,9 @@ export default function App() {
                 style={{ width: 264, height: 124, radius: 14, bgColor: th().cardFocusBg, borderWidth: 1, borderColor: th().cardBorder }}
               >
                 <View class="flex-col gap-[4]">
-                  <Text class="text-xs" style={{ textColor: th().ink }}>结束当前游戏并返回列表？</Text>
+                  <Text class="text-xs" style={{ textColor: th().ink }}>
+                    {isMopoForeground() ? "结束当前网游并返回冒泡网游？" : "结束当前游戏并返回列表？"}
+                  </Text>
                   <Text class="text-xs" style={{ textColor: th().ink2 }}>未保存的进度可能丢失。不会删除游戏文件。</Text>
                 </View>
                 <View class="flex-row gap-[8]" style={{ width: 232 }}>
@@ -1308,6 +1400,7 @@ interface GalleryViewProps {
   onQuickFlip: (delta: number) => void;
   onOpenGrid: () => void;
   onOpenStore: () => void;
+  onOpenMopo: () => void;
   onOpenSettings: () => void;
   onOpenAz: () => void;
   onApplyAz: () => void;
@@ -1356,6 +1449,7 @@ function GalleryView(props: GalleryViewProps) {
                 if (props.dockIndex === 0) props.onOpenGrid();
                 else if (props.dockIndex === 1) props.onOpenAz();
                 else if (props.dockIndex === 2) props.onOpenStore();
+                else if (props.dockIndex === 3) props.onOpenMopo();
                 else props.onOpenSettings();
               }),
             },
@@ -1552,7 +1646,7 @@ function GalleryView(props: GalleryViewProps) {
             focusable
             onPress={props.touch(props.onOpenGrid)}
             class="flex-col items-center justify-center gap-[3]"
-            style={{ width: 56, height: 48 }}
+            style={{ width: 62, height: 48 }}
           >
             <View
               class="items-center justify-center shadow"
@@ -1574,7 +1668,7 @@ function GalleryView(props: GalleryViewProps) {
             focusable
             onPress={props.touch(props.onOpenAz)}
             class="flex-col items-center justify-center gap-[3]"
-            style={{ width: 56, height: 48 }}
+            style={{ width: 62, height: 48 }}
           >
             <View
               class="items-center justify-center shadow"
@@ -1607,7 +1701,7 @@ function GalleryView(props: GalleryViewProps) {
             focusable
             onPress={props.touch(props.onOpenStore)}
             class="flex-col items-center justify-center gap-[3]"
-            style={{ width: 56, height: 48 }}
+            style={{ width: 62, height: 48 }}
           >
             <View
               class="items-center justify-center shadow"
@@ -1627,9 +1721,9 @@ function GalleryView(props: GalleryViewProps) {
 
           <View
             focusable
-            onPress={props.touch(props.onOpenSettings)}
+            onPress={props.touch(props.onOpenMopo)}
             class="flex-col items-center justify-center gap-[3]"
-            style={{ width: 56, height: 48 }}
+            style={{ width: 62, height: 48 }}
           >
             <View
               class="items-center justify-center shadow"
@@ -1642,9 +1736,38 @@ function GalleryView(props: GalleryViewProps) {
                 borderColor: isDockSlotFocused(3) ? props.theme.accent : props.theme.cardBorder,
               }}
             >
+              <Text
+                class="text-2xs font-bold"
+                style={{
+                  textColor: isDockSlotFocused(3) ? props.theme.accent : props.theme.ink2,
+                }}
+              >
+                MP
+              </Text>
+            </View>
+            <Text class="text-xs" style={{ textColor: isDockSlotFocused(3) ? props.theme.accent : props.theme.ink3 }}>冒泡网游</Text>
+          </View>
+
+          <View
+            focusable
+            onPress={props.touch(props.onOpenSettings)}
+            class="flex-col items-center justify-center gap-[3]"
+            style={{ width: 62, height: 48 }}
+          >
+            <View
+              class="items-center justify-center shadow"
+              style={{
+                width: 28,
+                height: 28,
+                radius: 999,
+                bgColor: props.theme.btnBg,
+                borderWidth: 1,
+                borderColor: isDockSlotFocused(4) ? props.theme.accent : props.theme.cardBorder,
+              }}
+            >
               <UiIcon kind="dock-gear" theme={props.theme.id} box={14} />
             </View>
-            <Text class="text-xs" style={{ textColor: isDockSlotFocused(3) ? props.theme.accent : props.theme.ink3 }}>设置</Text>
+            <Text class="text-xs" style={{ textColor: isDockSlotFocused(4) ? props.theme.accent : props.theme.ink3 }}>设置</Text>
           </View>
         </View>
       </Show>

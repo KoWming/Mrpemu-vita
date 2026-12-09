@@ -262,7 +262,7 @@ fn negative_control_ready_timer_has_zero_sleep_and_late_timer_waits_only_remaini
     let (mut env, _) = environment();
     // Freeze virtual clock deterministically: saturating_duration_since(future)==ZERO.
     env.last_speed_check.set(Instant::now() + Duration::from_secs(3600));
-    env.virtual_time_micros.set(40_000);
+    env.virtual_time_nanos.set(40_000_000);
     env.mythroad.state.mr_timer_state.set(&mut env.mem, mythroad::MrTimerState::Running as u32);
     env.mythroad.state.mr_timer_start_time = 0;
     env.mythroad.state.mr_timer_interval = 33;

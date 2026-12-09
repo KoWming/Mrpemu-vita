@@ -131,6 +131,15 @@ fn read_catalog_cache_safe(games_dir: &Path) -> CatalogCache {
     CatalogCache::default()
 }
 
+fn prune_mopo_entries(root: &Path, cache: &mut CatalogCache) -> bool {
+    let excluded = crate::mopo::mopo_excluded_catalog_names(root);
+    let before = cache.entries.len();
+    cache
+        .entries
+        .retain(|name, _| !excluded.contains(&name.to_ascii_lowercase()));
+    cache.entries.len() != before
+}
+
 /// Seconds since the epoch for a directory's mtime, or `None` when the host
 /// filesystem does not report one (then the scan always enumerates).
 fn dir_mtime_nanos(dir: &Path) -> Option<u64> {
@@ -164,7 +173,12 @@ impl Catalog {
     pub fn scan_fast_open(games_dir: impl AsRef<Path>) -> Result<Self, String> {
         let root = games_dir.as_ref().canonicalize().map_err(|e| format!("games directory: {e}"))?;
         let started = std::time::Instant::now();
-        let cache = read_catalog_cache_safe(&root);
+        let mut cache = read_catalog_cache_safe(&root);
+        let pruned_mopo = prune_mopo_entries(&root, &mut cache);
+        if pruned_mopo {
+            cache.version = 1;
+            write_catalog_cache_safe(&root, &cache);
+        }
         if cache.entries.is_empty() {
             return Self::scan_inner(root, false);
         }
@@ -218,6 +232,7 @@ impl Catalog {
         let cache_dir = host_cache_dir(&root);
         let cache_path = catalog_cache_path(&root);
         let mut cache = read_catalog_cache_safe(&root);
+        let pruned_mopo = prune_mopo_entries(&root, &mut cache);
         // Only pre-create placeholders inside `root` when caches actually live in `root`
         // (standalone non-mythroad directories); for `.../mythroad` caches live in parent
         // so host cache writes never perturb `root`'s directory mtime.
@@ -230,7 +245,7 @@ impl Catalog {
             }
         }
         let dir_mtime = dir_mtime_nanos(&root);
-        let mut cache_modified = false;
+        let mut cache_modified = pruned_mopo;
         let original_cache_len = cache.entries.len();
 
         // Fast path: nothing was created, deleted or renamed in the games
@@ -257,6 +272,15 @@ impl Catalog {
                         paths.push(root.join(&name));
                         final_cache.insert(name, entry);
                     }
+                    let reused_cache = CatalogCache {
+                        version: 1,
+                        dir_mtime,
+                        entries: final_cache,
+                        scanned_dir_mtime: dir_mtime,
+                    };
+                    if pruned_mopo {
+                        write_catalog_cache_safe(&root, &reused_cache);
+                    }
                     crate::diagnostics::record(&format!(
                         "catalog reused from cache: {} games, directory mtime unchanged ({} ms)",
                         games.len(),
@@ -267,12 +291,7 @@ impl Catalog {
                         games,
                         paths,
                         unindexed_items: Vec::new(),
-                        cache: CatalogCache {
-                            version: 1,
-                            dir_mtime,
-                            entries: final_cache,
-                            scanned_dir_mtime: dir_mtime,
-                        },
+                        cache: reused_cache,
                         needs_reconcile: false,
                     });
                 }
@@ -287,6 +306,7 @@ impl Catalog {
         }
 
         let entries = fs::read_dir(&root).map_err(|e| format!("games directory: {e}"))?;
+        let excluded_mopo = crate::mopo::mopo_excluded_catalog_names(&root);
         let mut raw_files = Vec::new();
 
         for entry in entries {
@@ -297,6 +317,9 @@ impl Catalog {
                 Err(_) => continue,
             };
             if !file_name.ends_with(".mrp") && !file_name.ends_with(".MRP") {
+                continue;
+            }
+            if excluded_mopo.contains(&file_name.to_ascii_lowercase()) {
                 continue;
             }
 
@@ -505,6 +528,9 @@ impl Catalog {
             .and_then(|n| n.to_str())
             .ok_or_else(|| "invalid downloaded filename".to_string())?
             .to_owned();
+        if crate::mopo::is_mopo_excluded_catalog_name(&self.root, &file_name) {
+            return Ok(());
+        }
         let (title, metadata, raw_hdr, raw_len) = screened_with_header(&canonical)?;
         #[cfg(feature = "skymrp")]
         {
@@ -558,6 +584,7 @@ pub(crate) fn diff_directory_against_cache(
 ) -> Result<(bool, Vec<(PathBuf, String)>, Vec<(PathBuf, String)>), String> {
     let sampled_mtime = dir_mtime_nanos(root);
     let entries = fs::read_dir(root).map_err(|e| format!("games directory: {e}"))?;
+    let excluded_mopo = crate::mopo::mopo_excluded_catalog_names(root);
     let mut disk_names: Vec<String> = Vec::new();
     for entry in entries {
         let entry = match entry {
@@ -568,6 +595,9 @@ pub(crate) fn diff_directory_against_cache(
             continue;
         };
         if !file_name.ends_with(".mrp") && !file_name.ends_with(".MRP") {
+            continue;
+        }
+        if excluded_mopo.contains(&file_name.to_ascii_lowercase()) {
             continue;
         }
         disk_names.push(file_name);

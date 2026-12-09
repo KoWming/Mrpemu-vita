@@ -2,6 +2,72 @@
 use crate::{environment::Environment, mrp, options::{Options, RuntimeMode}, window::Window, Event};
 use std::path::Path;
 
+/// Exact byte length of the `StartMrpParam` structure shared between MopO host
+/// launchers and `gwysns.mrp` via `mr_platEx(0x00200100 / 0x00200102)`.
+pub const START_MRP_PARAM_LEN: usize = 1868;
+
+/// Maximum dependency entries carried inside [`StartMrpParam`].
+pub const START_MRP_MAX_DEPENDS: usize = 40;
+
+/// ESB packet pulled by `gwysns.mrp` via `mr_platEx(0x00200000)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EsbSendPacket {
+    pub mod_id: i32,
+    pub seq_id: i32,
+    pub data: Vec<u8>,
+}
+
+/// Dependency module descriptor inside [`StartMrpParam`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartMrpDepend {
+    pub mrp_name: String,
+    pub ext_id: u16,
+}
+
+/// Launch descriptor supplied to `gwysns.mrp` when starting a sub-module/game
+/// via `mr_event(2000, node_type, 0)` + `mr_platEx(0x00200100 / 0x00200102)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartMrpParam {
+    pub node_type: u16,
+    pub url: String,
+    pub ext_id: u16,
+    pub entry_code: u32,
+    pub arg: u32,
+    pub arg1: u32,
+    pub unload_flag: u8,
+    pub mrp_name: String,
+    pub depends: Vec<StartMrpDepend>,
+}
+
+impl StartMrpParam {
+    /// Encode into the exact 1868-byte (`0x74C`) little-endian ABI structure
+    /// expected by `gwysns.mrp` (`setStartMrpParam` / `setDependMrpInfo`).
+    pub fn encode_1868(&self) -> [u8; START_MRP_PARAM_LEN] {
+        let mut buf = [0u8; START_MRP_PARAM_LEN];
+        buf[0x00..0x02].copy_from_slice(&self.node_type.to_le_bytes());
+        let url_bytes = self.url.as_bytes();
+        let url_len = url_bytes.len().min(127);
+        buf[0x02..0x02 + url_len].copy_from_slice(&url_bytes[..url_len]);
+        buf[0x82..0x84].copy_from_slice(&self.ext_id.to_le_bytes());
+        buf[0x84..0x88].copy_from_slice(&self.entry_code.to_le_bytes());
+        buf[0x88..0x8C].copy_from_slice(&self.arg.to_le_bytes());
+        buf[0x8C..0x90].copy_from_slice(&self.arg1.to_le_bytes());
+        buf[0x90] = self.unload_flag;
+        let name_bytes = self.mrp_name.as_bytes();
+        let name_len = name_bytes.len().min(40);
+        buf[0x91..0x91 + name_len].copy_from_slice(&name_bytes[..name_len]);
+
+        for (idx, dep) in self.depends.iter().take(START_MRP_MAX_DEPENDS).enumerate() {
+            let entry_off = 0xBA + idx * 42;
+            let dep_bytes = dep.mrp_name.as_bytes();
+            let dep_len = dep_bytes.len().min(39);
+            buf[entry_off..entry_off + dep_len].copy_from_slice(&dep_bytes[..dep_len]);
+            buf[entry_off + 40..entry_off + 42].copy_from_slice(&dep.ext_id.to_le_bytes());
+        }
+        buf
+    }
+}
+
 #[cfg(test)]
 #[path = "hosted_lua_tests.rs"]
 mod tests;
@@ -39,6 +105,39 @@ pub trait Host {
     fn speed_multiplier(&self) -> f32 { 1.0 }
     /// Configured heap size in KB for mr_malloc (default: None -> 4096 KB = 4 MiB).
     fn heap_size_kb(&self) -> Option<usize> { None }
+    /// Desired guest screen resolution in pixels (default: 240x320).
+    fn screen_size(&self) -> (u32, u32) { (240, 320) }
+    /// Whether `mr_getTime()` must always read the live monotonic clock via SVC instead of
+    /// the JIT batch-synced native RAM slot. Enable for live online games whose servers
+    /// enforce strict real-time timer cadence parity; ordinary offline JIT games keep the
+    /// faster 2-instruction native read.
+    fn strict_live_clock(&self) -> bool { false }
+    /// Called when the guest opens a Mythroad text edit box (`mr_editCreate`).
+    fn on_text_input_started(
+        &mut self,
+        _title: &str,
+        _initial: &str,
+        _input_type: i32,
+        _max_len: usize,
+    ) {}
+    /// Called when the guest edit box closes (`mr_editRelease` / dialog finish).
+    fn on_text_input_stopped(&mut self) {}
+    /// Pull next pending ESB outbound packet for `mr_platEx(0x00200000)`.
+    fn take_esb_send_packet(&mut self) -> Option<EsbSendPacket> { None }
+    /// Notified when `gwysns.mrp` reports an ESB connection state change (`0x00200001`).
+    fn on_esb_state_change(&mut self, _state: u8) {}
+    /// Notified when `gwysns.mrp` dispatches an inbound ESB message (`0x00200002`).
+    fn on_esb_receive_message(&mut self, _mod_id: i32, _data: &[u8]) {}
+    /// Notified when `gwysns.mrp` reports send completion (`0x00200003`).
+    fn on_esb_send_result(&mut self, _mod_id: i32, _success: bool, _seq_id: i32) {}
+    /// Notified when `gwyaz.mrp`/`gwysns.mrp` main engine state changes (`0x00200004`).
+    fn on_esb_main_ext_state_change(&mut self, _state: u8) {}
+    /// Fetch pending sub-module launch descriptor (`0x00200100` / `0x00200102`).
+    fn get_start_mrp_param(&mut self, _ext_id: i32) -> Option<StartMrpParam> { None }
+    /// Notified when a launched sub-module returns to the entry UI (`0x00200101` / `0x00200103`).
+    fn on_return_entry_ui(&mut self, _code: i32) {}
+    /// Notified when launching a sub-module failed (`0x00200104`).
+    fn on_start_mrp_error(&mut self) {}
     /// Opt in once at Environment creation; disabled hosts incur no clock reads.
     /// Profiling reads the monotonic clock at CPU batch/SVC/sleep boundaries,
     /// never per instruction. SVC-heavy workloads may still see measurable cost.
@@ -93,7 +192,11 @@ pub enum RunOutcome { Exited, Stopped }
 pub fn run_hosted(mrp_path: impl AsRef<Path>, host: impl Host + 'static) -> Result<RunOutcome, String> {
     let path = mrp_path.as_ref().to_path_buf();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let options = Options::default();
+        let mut options = Options::default();
+        let (sw, sh) = host.screen_size();
+        if sw > 0 && sh > 0 && sw <= 1024 && sh <= 1024 {
+            options.screen_size = (sw, sh);
+        }
         let mut window = Window::hosted(Box::new(host), &options);
         if window.check_stop().is_err() { return Ok(RunOutcome::Stopped); }
         let path = path.canonicalize().map_err(|e| format!("Could not resolve MRP path: {e}"))?;

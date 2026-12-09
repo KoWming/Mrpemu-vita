@@ -505,6 +505,12 @@ pub(super) fn mr_draw_bitmap(
         }
     }
 
+    if let Some(ref mut editbox) = env.mythroad.editbox {
+        // Keep the latest game frame ready for when the modal EditBox closes,
+        // without clobbering the active on-screen EditBox overlay.
+        editbox.update_background(&env.mythroad.display_buf);
+        return;
+    }
     env.window.refresh(&env.mythroad.display_buf, screen_w, screen_h);
 }
 

@@ -9,22 +9,23 @@ use crate::mem::{ConstPtr, ConstVoidPtr, GuestUSize, MutPtr, MutVoidPtr};
 use crate::Environment;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::MrResult;
 
-const DSM_SUPPORT_SOCK_NUM: usize = 5;
+const DSM_SUPPORT_SOCK_NUM: usize = 16;
 const MR_SOCK_STREAM: i32 = 0;
 const MR_SOCK_DGRAM: i32 = 1;
 const MR_SOCKET_NONBLOCK: i32 = 1;
 const CMWAP_PROXY_IP: u32 = 0x0a0000ac;
-const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_POSITIVE_CACHE_TTL: Duration = Duration::from_secs(300);
+const DNS_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(3);
 const DNS_CACHE_MAX_ENTRIES: usize = 64;
-const MAX_IN_FLIGHT_DNS: usize = 4;
-const MAX_IN_FLIGHT_CONNECT: usize = 4;
-const ASYNC_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_IN_FLIGHT_DNS: usize = 16;
+const MAX_IN_FLIGHT_CONNECT: usize = 16;
+const ASYNC_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
 struct DnsCacheEntry {
     ip: Option<[u8; 4]>,
@@ -114,11 +115,16 @@ fn dns_cache_store(host_lower: String, ip: Option<[u8; 4]>) {
             map.remove(&oldest_key);
         }
     }
+    let ttl = if ip.is_some() {
+        DNS_POSITIVE_CACHE_TTL
+    } else {
+        DNS_NEGATIVE_CACHE_TTL
+    };
     map.insert(
         host_lower,
         DnsCacheEntry {
             ip,
-            expires_at: now + DNS_CACHE_TTL,
+            expires_at: now + ttl,
         },
     );
 }
@@ -179,15 +185,29 @@ impl Default for SocketSlot {
     }
 }
 
+struct PendingConnect {
+    rx: mpsc::Receiver<Result<std::net::TcpStream, String>>,
+    ready: Arc<AtomicBool>,
+}
+
+struct StateDnsJobGuard(Arc<AtomicUsize>);
+
+impl Drop for StateDnsJobGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct State {
     pub initialized: bool,
     pub init_callback: GuestFunction,
     pub mode: Option<String>,
     sockets: [SocketSlot; DSM_SUPPORT_SOCK_NUM],
-    pending_connects: [Option<mpsc::Receiver<Result<std::net::TcpStream, String>>>; DSM_SUPPORT_SOCK_NUM],
+    pending_connects: [Option<PendingConnect>; DSM_SUPPORT_SOCK_NUM],
     dns_tx: mpsc::Sender<DnsCompletion>,
     dns_rx: mpsc::Receiver<DnsCompletion>,
     dns_ready: Arc<AtomicUsize>,
+    dns_in_flight: Arc<AtomicUsize>,
 }
 
 impl State {
@@ -202,6 +222,7 @@ impl State {
             dns_tx,
             dns_rx,
             dns_ready: Arc::new(AtomicUsize::new(0)),
+            dns_in_flight: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -210,10 +231,26 @@ impl State {
         self.dns_tx = dns_tx;
         self.dns_rx = dns_rx;
         self.dns_ready = Arc::new(AtomicUsize::new(0));
+        self.dns_in_flight = Arc::new(AtomicUsize::new(0));
     }
 
     pub(crate) fn has_pending_dns_callbacks(&self) -> bool {
         self.dns_ready.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn has_ready_connects(&self) -> bool {
+        self.pending_connects
+            .iter()
+            .any(|slot| slot.as_ref().is_some_and(|c| c.ready.load(Ordering::Acquire)))
+    }
+
+    pub(crate) fn has_pending_network_events(&self) -> bool {
+        self.has_pending_dns_callbacks() || self.has_ready_connects()
+    }
+
+    pub(crate) fn has_in_flight_network(&self) -> bool {
+        self.dns_in_flight.load(Ordering::Acquire) > 0
+            || self.pending_connects.iter().any(Option::is_some)
     }
 
     fn reset_sockets(&mut self) {
@@ -338,28 +375,27 @@ pub(crate) fn mr_connect(
             env.mythroad.state.network.sockets[index].status = SocketStatus::Err;
             return MrResult::Failed as i32;
         };
-        let target_addr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+        let target_addr = std::net::SocketAddrV4::new(
             Ipv4Addr::from(ip.to_be_bytes()),
             port,
-        ));
+        );
         let (tx, rx) = mpsc::channel();
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_for_thread = Arc::clone(&ready);
         let spawn = std::thread::Builder::new()
             .name("mrp-connect".into())
             .stack_size(64 * 1024)
             .spawn(move || {
                 let _guard = guard;
-                let res = std::net::TcpStream::connect_timeout(&target_addr, ASYNC_CONNECT_TIMEOUT)
-                    .and_then(|stream| {
-                        stream.set_nonblocking(true)?;
-                        Ok(stream)
-                    })
+                let res = libc::sys::socket::connect_tcp_nonblocking(target_addr, ASYNC_CONNECT_TIMEOUT)
                     .map_err(|e| e.to_string());
                 let _ = tx.send(res);
+                ready_for_thread.store(true, Ordering::Release);
             });
         return match spawn {
             Ok(_) => {
                 env.mythroad.state.network.sockets[index].status = SocketStatus::Connecting;
-                env.mythroad.state.network.pending_connects[index] = Some(rx);
+                env.mythroad.state.network.pending_connects[index] = Some(PendingConnect { rx, ready });
                 MrResult::Waiting as i32
             }
             Err(e) => {
@@ -388,6 +424,27 @@ pub(crate) fn mr_connect(
         );
         env.mythroad.state.network.sockets[index].status = SocketStatus::Err;
         MrResult::Failed as i32
+    }
+}
+
+/// Query socket connection status for `mr_plat(MR_CONNECT /* 1001 */, socket)` (`mrc_getSocketState`).
+/// Matches Android `libmrpoid.so` `mr_getSocketState`:
+/// - `SocketStatus::Connected` => `MR_SUCCESS` (`0`)
+/// - `SocketStatus::Connecting` => polls pending connect, returning `MR_SUCCESS`, `MR_WAITING` (`2`), or `MR_FAILED` (`-1`)
+/// - `Close` / `Open` / `Err` / invalid index => marks `Err` and returns `MR_FAILED` (`-1`)
+pub(crate) fn mr_get_socket_state(env: &mut Environment, socket: i32) -> i32 {
+    let Some(index) = env.mythroad.state.network.socket_index(socket) else {
+        log!("Warning: mr_getSocketState invalid socket {socket}, returning MR_FAILED");
+        return MrResult::Failed as i32;
+    };
+    poll_pending_connect(env, index);
+    match env.mythroad.state.network.sockets[index].status {
+        SocketStatus::Connected => MrResult::Success as i32,
+        SocketStatus::Connecting => MrResult::Waiting as i32,
+        SocketStatus::Close | SocketStatus::Open | SocketStatus::Err => {
+            env.mythroad.state.network.sockets[index].status = SocketStatus::Err;
+            MrResult::Failed as i32
+        }
     }
 }
 
@@ -450,7 +507,7 @@ fn mr_get_host_by_name_inner(
 
     let host_lower = host.to_ascii_lowercase();
 
-    // Serve positive and negative results from the bounded 60s TTL cache in 0 ms.
+    // Serve positive (90s) and short negative (3s) results from the bounded TTL cache in 0 ms.
     if let Some(cached) = dns_cache_lookup(&host_lower) {
         return match cached {
             Some(ip) => u32::from_be_bytes(ip) as i32,
@@ -471,13 +528,18 @@ fn mr_get_host_by_name_inner(
 
         let tx = env.mythroad.state.network.dns_tx.clone();
         let ready = Arc::clone(&env.mythroad.state.network.dns_ready);
+        let state_dns_counter = Arc::clone(&env.mythroad.state.network.dns_in_flight);
+        state_dns_counter.fetch_add(1, Ordering::AcqRel);
+        let state_dns_guard = StateDnsJobGuard(state_dns_counter);
         let host_for_thread = host.clone();
         let cache_key = host_lower;
 
         let spawn_result = std::thread::Builder::new()
             .name("mrp-dns".to_string())
+            .stack_size(64 * 1024)
             .spawn(move || {
                 let _guard = guard;
+                let _state_guard = state_dns_guard;
                 let ip = resolver(&host_for_thread);
                 if ip.is_none() {
                     log!("Warning: async mr_getHostByName failed to resolve {host_for_thread:?}");
@@ -527,7 +589,7 @@ pub(crate) fn mr_get_host_by_name(
 
 fn poll_pending_connect(env: &mut Environment, index: usize) {
     let outcome = match env.mythroad.state.network.pending_connects[index].as_ref() {
-        Some(rx) => match rx.try_recv() {
+        Some(pending) => match pending.rx.try_recv() {
             Ok(res) => Some(res),
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => Some(Err("connect worker disconnected".into())),
@@ -1139,6 +1201,117 @@ mod tests {
         }
         assert!(connected, "async non-blocking connect did not complete");
         assert_eq!(mr_close_socket(&mut env, sock), MrResult::Success as i32);
+        let _ = accept_thread.join();
+    }
+
+    #[test]
+    fn mr_get_socket_state_tracks_async_connect_and_mr_recv_detects_eof() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let accept_thread = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+
+        let mut env = test_env();
+        assert_eq!(
+            crate::dsm::mr_plat(&mut env, 1001, 99),
+            MrResult::Failed as i32
+        );
+
+        let sock = mr_socket(&mut env, MR_SOCK_STREAM, libc::netdb::IPPROTO_TCP);
+        assert!(sock >= 0);
+
+        let ip = u32::from_be_bytes([127, 0, 0, 1]);
+        assert_eq!(
+            mr_connect(&mut env, sock, ip, port, MR_SOCKET_NONBLOCK),
+            MrResult::Waiting as i32
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut connected = false;
+        while Instant::now() < deadline {
+            let st = crate::dsm::mr_plat(&mut env, 1001, sock as u32);
+            if st == MrResult::Success as i32 {
+                connected = true;
+                break;
+            }
+            assert_eq!(st, MrResult::Waiting as i32);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(connected, "mr_plat(1001) did not observe connected state");
+        let _ = accept_thread.join();
+
+        let rx_buf = env.mem.alloc(16);
+        let eof_deadline = Instant::now() + Duration::from_secs(1);
+        let mut saw_eof = false;
+        while Instant::now() < eof_deadline {
+            let n = mr_recv(&mut env, sock, rx_buf, 16);
+            if n == MrResult::Failed as i32 {
+                saw_eof = true;
+                break;
+            }
+            assert_eq!(n, 0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_eof, "mr_recv must return MR_FAILED (-1) on TCP EOF");
+        assert_eq!(
+            crate::dsm::mr_plat(&mut env, 1001, sock as u32),
+            MrResult::Failed as i32
+        );
+        assert_eq!(mr_close_socket(&mut env, sock), MrResult::Success as i32);
+    }
+
+    #[test]
+    fn wifi_available_and_expanded_socket_pool_and_connect_wakeup() {
+        let mut env = test_env();
+        assert_eq!(
+            crate::dsm::mr_plat(&mut env, 1327, 0),
+            MrResult::Success as i32,
+            "MR_WIFI_AVAILABLE must report MR_SUCCESS so games use Wi-Fi throughput"
+        );
+
+        let mut socks = Vec::new();
+        for _ in 0..12 {
+            let s = mr_socket(&mut env, MR_SOCK_STREAM, libc::netdb::IPPROTO_TCP);
+            assert!(s >= 0, "socket pool must support >8 concurrent sockets");
+            socks.push(s);
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let accept_thread = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+
+        let sock = socks[0];
+        let ip = u32::from_be_bytes([127, 0, 0, 1]);
+        assert_eq!(
+            mr_connect(&mut env, sock, ip, port, MR_SOCKET_NONBLOCK),
+            MrResult::Waiting as i32
+        );
+        assert!(env.mythroad.state.network.has_in_flight_network());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !env.mythroad.state.network.has_pending_network_events() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            env.mythroad.state.network.has_pending_network_events(),
+            "completed async connect must signal immediate event-loop wakeup"
+        );
+        poll_dns_callbacks(&mut env).unwrap();
+        assert!(!env.mythroad.state.network.has_pending_network_events());
+        assert!(!env.mythroad.state.network.has_in_flight_network());
+        assert_eq!(
+            crate::dsm::mr_plat(&mut env, 1001, sock as u32),
+            MrResult::Success as i32
+        );
+
+        for s in socks {
+            assert_eq!(mr_close_socket(&mut env, s), MrResult::Success as i32);
+        }
         let _ = accept_thread.join();
     }
 }

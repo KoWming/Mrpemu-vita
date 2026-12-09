@@ -42,7 +42,7 @@ export interface EmulatorSettings {
   resolution: string;
   zoom: string;
   rotation: number;
-  filter: string; // "linear" (双线性平滑) | "point" (邻近点采样)
+  filter: string; // "none" (无) | "hd" (高清) | "lcd" (液晶) | "retro" (复古) | "texture" (质感)
   showFps: boolean;
   pureWings?: boolean;
   speed: string;
@@ -56,6 +56,84 @@ export interface EmulatorSettings {
   btnShoulders: string;
   gallerySort?: string; // "default" | "recent" | "name_asc" | "name_desc"
   recentGames?: string[]; // recently launched game fileNames (most recent first)
+}
+
+export type MopoPhase =
+  | "idle"
+  | "bootingMainExt"
+  | "connectingEsb"
+  | "loggingIn"
+  | "loggedIn"
+  | "launchingGame"
+  | "inGame"
+  | "directLogin"
+  | "error";
+
+export interface MopoAccountConfig {
+  account: string;
+  password: string;
+  rememberPassword: boolean;
+  esbServer: string;
+  resolution: string;
+  lastSkyId: number;
+  lastNickName: string;
+  configVersion?: number;
+}
+
+export interface MopoDownloadSnapshot {
+  active: boolean;
+  mrpName: string;
+  title: string;
+  currentFile: string;
+  completedFiles: number;
+  totalFiles: number;
+  resolution: string;
+  message: string;
+  error: string | null;
+}
+
+export interface MopoGameEntry {
+  title: string;
+  mrpName: string;
+  extId: number;
+  entryCode: number;
+  hasMainMrp: boolean;
+  missingDepends: string[];
+  ready: boolean;
+}
+
+export interface MopoStatusSnapshot {
+  phase: MopoPhase;
+  mainExtReady: boolean;
+  esbState: number;
+  esbConnected: boolean;
+  account: string;
+  skyId: number;
+  nickName: string;
+  esbServer: string;
+  hasGwyaz: boolean;
+  activeGame: string | null;
+  error: string | null;
+  games: MopoGameEntry[];
+  download?: MopoDownloadSnapshot | null;
+}
+
+export interface ImeUiStatus {
+  supported: boolean;
+  status: "idle" | "open" | "confirmed" | "canceled";
+  text: string | null;
+}
+
+export interface T9Candidate {
+  text: string;
+  consumedDigits: number;
+  pinyin: string;
+}
+
+export interface T9QueryResult {
+  syllables: string[];
+  candidates: T9Candidate[];
+  valid: boolean;
 }
 
 export interface MrpBridge {
@@ -76,6 +154,18 @@ export interface MrpBridge {
   setPureKeys?(open: boolean): boolean;
   getWingPressMask?(): number;
   getSettingsVersion?(): number;
+  mopoGetStatus?(): MopoStatusSnapshot;
+  mopoGetConfig?(): MopoAccountConfig;
+  mopoSaveConfig?(cfg: MopoAccountConfig): MopoAccountConfig;
+  mopoLogin?(opts: { account: string; password: string; esbServer?: string; resolution?: string }): MopoStatusSnapshot;
+  mopoLogout?(): MopoStatusSnapshot;
+  mopoLaunchGame?(opts: { mrpName: string; account?: string; password?: string; esbServer?: string; resolution?: string }): MopoStatusSnapshot;
+  mopoLaunchDirect?(opts?: { esbServer?: string; resolution?: string }): MopoStatusSnapshot;
+  mopoDownloadGame?(opts: { mrpName: string; resolution?: string; force?: boolean }): MopoStatusSnapshot;
+  t9Query?(opts: { digits: string; syllable?: string }): T9QueryResult;
+  t9Associate?(opts: { text: string }): string[];
+  imeOpen?(opts: { title?: string; initial?: string; maxLen?: number; password?: boolean }): { opened: boolean; supported: boolean };
+  imePoll?(): ImeUiStatus;
 }
 
 declare global { var mrp: MrpBridge | undefined; }
@@ -146,5 +236,18 @@ export function connect(candidate: unknown = globalThis.mrp): MrpBridge {
     getPureKeys: bridge.getPureKeys ? () => bridge.getPureKeys!() : undefined,
     setPureKeys: bridge.setPureKeys ? open => bridge.setPureKeys!(open) : undefined,
     getWingPressMask: bridge.getWingPressMask ? () => bridge.getWingPressMask!() : undefined,
+    getSettingsVersion: bridge.getSettingsVersion ? () => bridge.getSettingsVersion!() : undefined,
+    mopoGetStatus: bridge.mopoGetStatus ? () => bridge.mopoGetStatus!() : undefined,
+    mopoGetConfig: bridge.mopoGetConfig ? () => bridge.mopoGetConfig!() : undefined,
+    mopoSaveConfig: bridge.mopoSaveConfig ? cfg => bridge.mopoSaveConfig!(cfg) : undefined,
+    mopoLogin: bridge.mopoLogin ? opts => bridge.mopoLogin!(opts) : undefined,
+    mopoLogout: bridge.mopoLogout ? () => bridge.mopoLogout!() : undefined,
+    mopoLaunchGame: bridge.mopoLaunchGame ? opts => bridge.mopoLaunchGame!(opts) : undefined,
+    mopoLaunchDirect: bridge.mopoLaunchDirect ? opts => bridge.mopoLaunchDirect!(opts) : undefined,
+    mopoDownloadGame: bridge.mopoDownloadGame ? opts => bridge.mopoDownloadGame!(opts) : undefined,
+    t9Query: bridge.t9Query ? opts => bridge.t9Query!(opts) : undefined,
+    t9Associate: bridge.t9Associate ? opts => bridge.t9Associate!(opts) : undefined,
+    imeOpen: bridge.imeOpen ? opts => bridge.imeOpen!(opts) : undefined,
+    imePoll: bridge.imePoll ? () => bridge.imePoll!() : undefined,
   };
 }

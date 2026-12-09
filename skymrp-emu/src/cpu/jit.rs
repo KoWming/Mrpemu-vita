@@ -413,7 +413,7 @@ fn decode_arm_pc_rel_alu(word: u32, pc: u32) -> Option<u32> {
     Some(pc.wrapping_add(8))
 }
 
-/// Decode unshifted ARM `MOV{cond} pc, Rm` (`S=0`, `Rm <= 14`, non-interworking).
+/// Decode unshifted ARM `MOV{cond} pc, Rm` (`S=0`, `Rm <= 14`, ARMv7 interworking `BXWritePC`).
 fn decode_arm_mov_pc(word: u32) -> Option<(u32, u32)> {
     let cond = word >> 28;
     if cond == 15 { return None; }
@@ -2661,28 +2661,41 @@ fn try_emit_ops(
                 writes_pc = true;
             }
             DecodedOp::TermArmMovPc { cond, rm, fallthrough_pc } => {
-                // ARM MOV{cond} pc, Rm (non-interworking): branchless, zero MRS/MSR.
-                let needed = if cond == 0xe { 6 } else { 8 };
-                if native_count + needed > MAX_NATIVE_WORDS {
+                // ARMv7 `MOV{cond} pc, Rm` (`S=0`) executes `ALUWritePC` -> `BXWritePC`:
+                // bit0 == 1 switches cleanly to Thumb (`PC = Rm & !1`, `CPSR.T = 1`),
+                // bit0 == 0 stays in ARM (`PC = Rm & !3`, `CPSR.T = 0`).
+                let cond_extra = if cond != 0xe { 1 + 7 } else { 0 };
+                if native_count + cond_extra + 6 + 17 > MAX_NATIVE_WORDS {
                     return None;
+                }
+                let branch_idx = native_count;
+                if cond != 0xe {
+                    native_count += 1; // placeholder for b{cond^1} .Lnot_taken
                 }
                 native_image[native_count] = 0xe59a_c044; // ldr r12, [r10, #68]
                 native_image[native_count + 1] = 0xe24c_c000 | (block_ticks & 0xff);
                 native_image[native_count + 2] = 0xe58a_c044;
-                native_count += 3;
-                if cond != 0xe {
-                    native_image[native_count] = encode_movw(0xe, 12, fallthrough_pc & 0xffff);
-                    native_image[native_count + 1] = encode_movt(0xe, 12, fallthrough_pc >> 16);
-                    native_count += 2;
-                }
-                native_image[native_count] = if rm >= 10 {
-                    (cond << 28) | 0x059a_c000 | (rm * 4) // ldr{cond} r12, [r10, #(rm*4)]
+                native_image[native_count + 3] = 0xe10f_c000; // mrs r12, CPSR
+                native_image[native_count + 4] = 0xe58a_c054; // str r12, [r10, #84]
+                native_image[native_count + 5] = if rm >= 10 {
+                    0xe59a_c000 | (rm * 4) // ldr r12, [r10, #(rm * 4)]
                 } else {
-                    (cond << 28) | 0x01a0_c000 | rm // mov{cond} r12, rm
+                    0xe1a0_c000 | rm // mov r12, rm
                 };
-                native_image[native_count + 1] = 0xe58a_c03c; // str r12, [r10, #60]
-                native_image[native_count + 2] = 0xe12f_ff1e; // bx lr
-                native_count += 3;
+                native_count += 6;
+                native_count = emit_arm_interworking_return(native_image, native_count, MAX_NATIVE_WORDS, 3)?;
+                if cond != 0xe {
+                    let off = (native_count as i32 - (branch_idx as i32 + 2)) as u32 & 0x00ff_ffff;
+                    native_image[branch_idx] = ((cond ^ 1) << 28) | 0x0a00_0000 | off;
+                    native_image[native_count] = 0xe59a_c044;
+                    native_image[native_count + 1] = 0xe24c_c000 | (block_ticks & 0xff);
+                    native_image[native_count + 2] = 0xe58a_c044;
+                    native_image[native_count + 3] = encode_movw(0xe, 12, fallthrough_pc & 0xffff);
+                    native_image[native_count + 4] = encode_movt(0xe, 12, fallthrough_pc >> 16);
+                    native_image[native_count + 5] = 0xe58a_c03c;
+                    native_image[native_count + 6] = 0xe12f_ff1e;
+                    native_count += 7;
+                }
                 writes_pc = true;
             }
             DecodedOp::TermArmLdrPc { word, pc_val, fallthrough_pc } => {
@@ -2756,7 +2769,7 @@ fn try_emit_ops(
                 native_image[native_count + 10] = 0xe49d_0004; // ldr   r0, [sp], #4
                 native_count += 11;
 
-                native_count = emit_arm_interworking_return(native_image, native_count, MAX_NATIVE_WORDS, 1)?;
+                native_count = emit_arm_interworking_return(native_image, native_count, MAX_NATIVE_WORDS, 3)?;
                 if cond != 0xe {
                     let off = (native_count as i32 - (branch_idx as i32 + 2)) as u32 & 0x00ff_ffff;
                     native_image[branch_idx] = ((cond ^ 1) << 28) | 0x0a00_0000 | off;
@@ -2830,7 +2843,7 @@ fn try_emit_ops(
                 native_image[native_count + 4] = 0xe49d_0004; // LDR r0, [sp], #4
                 native_image[native_count + 5] = 0xe49d_c004; // LDR r12, [sp], #4 (saved_pc)
                 native_count += 6;
-                native_count = emit_interworking_return(native_image, native_count, MAX_NATIVE_WORDS, 1)?;
+                native_count = emit_interworking_return(native_image, native_count, MAX_NATIVE_WORDS, 3)?;
                 writes_pc = true;
             }
             DecodedOp::TermArmPopPc { cond, rlist, sp_inc, fallthrough_pc } => {
@@ -2924,7 +2937,7 @@ fn try_emit_ops(
                 native_image[native_count + 3] = 0xe49d_0004; // LDR r0, [sp], #4
                 native_image[native_count + 4] = 0xe49d_c004; // LDR r12, [sp], #4 (saved_pc)
                 native_count += 5;
-                native_count = emit_arm_interworking_return(native_image, native_count, MAX_NATIVE_WORDS, 1)?;
+                native_count = emit_arm_interworking_return(native_image, native_count, MAX_NATIVE_WORDS, 3)?;
                 if cond != 0xe {
                     let off = (native_count as i32 - (branch_idx as i32 + 2)) as u32 & 0x00ff_ffff;
                     native_image[branch_idx] = ((cond ^ 1) << 28) | 0x0a00_0000 | off;
@@ -5497,6 +5510,14 @@ mod tests {
                 ctx.regs[14] = ret_lr;
                 ctx.regs[15] = pc_b2;
                 lockstep_execute(&mut ctx, &block_b2).expect("ARM prologue/epilogue lockstep");
+                let eff_lr = ret_lr.rotate_right(sp_off * 8);
+                if (eff_lr & 1) == 0 {
+                    assert_eq!(ctx.cpsr & 0x20, 0, "LDMFD even target must stay in ARM");
+                    assert_eq!(ctx.regs[15] & 3, 0, "LDMFD ARM target must be 4-byte aligned");
+                } else {
+                    assert_ne!(ctx.cpsr & 0x20, 0, "LDMFD odd target must switch to Thumb");
+                    assert_eq!(ctx.regs[15] & 1, 0, "LDMFD Thumb target must be 2-byte aligned");
+                }
             }
         }
 
@@ -5517,11 +5538,19 @@ mod tests {
         let pc_c2 = 0x39a0u32;
         mem.write(MutPtr::from_bits(pc_c2), 0x11a0_f00eu32); // MOVNE pc, lr
         let block_c2 = JitCompiler::compile_at_least(&mem, pc_c2, 8, 1).expect("cond MOV pc, lr");
-        for (cpsr, lr) in [(0x0000_0010u32, 0x2200u32), (0x4000_0010u32, 0x2200u32), (0x0000_0010u32, 0x2201u32)] {
+        for (cpsr, lr, taken, exp_pc, exp_thumb) in [
+            (0x0000_0010u32, 0x2200u32, true, 0x2200u32, false),
+            (0x4000_0010u32, 0x2200u32, false, pc_c2 + 4, false),
+            (0x0000_0010u32, 0x2201u32, true, 0x2200u32, true),
+            (0x0000_0010u32, 0x2202u32, true, 0x2200u32, false),
+            (0x0000_0010u32, 0x2203u32, true, 0x2202u32, true),
+        ] {
             let mut ctx = CpuContext { cpsr, ticks_remaining: 50, ..Default::default() };
             ctx.regs[14] = lr;
             ctx.regs[15] = pc_c2;
             lockstep_execute(&mut ctx, &block_c2).expect("cond MOV pc, lr lockstep");
+            assert_eq!(ctx.regs[15], exp_pc, "MOVNE pc, lr taken={taken} lr={lr:#x}");
+            assert_eq!((ctx.cpsr & 0x20) != 0, exp_thumb, "MOVNE pc, lr Thumb bit lr={lr:#x}");
         }
 
         let pc_c3 = 0x39c0u32;

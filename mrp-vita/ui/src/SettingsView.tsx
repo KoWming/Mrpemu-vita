@@ -6,6 +6,7 @@ import { UiIcon } from "./Icons.tsx";
 import { MenuIcon } from "./MenuIcon.tsx";
 import { V34Canvas, V34Footer, V34SubHeader, V34Switch } from "./UiChrome.tsx";
 import { canonicalGallerySort, GALLERY_SORT_OPTIONS } from "./gallery-sort.ts";
+import { canonicalScreenFilter, SCREEN_FILTER_OPTIONS, stepScreenFilter } from "./screen-filter.ts";
 import { canonicalThemeId, getTheme, type ThemeColors } from "./theme.ts";
 
 function SegControl<T extends string | number>(props: {
@@ -31,8 +32,8 @@ function SegControl<T extends string | number>(props: {
               class="items-center justify-center"
               style={{
                 height: 17,
-                paddingL: 7,
-                paddingR: 7,
+                paddingL: props.options.length >= 5 ? 6 : 7,
+                paddingR: props.options.length >= 5 ? 6 : 7,
                 radius: 5,
                 bgColor: active() ? activeBg() : "#00000000",
               }}
@@ -56,7 +57,7 @@ export const DEFAULT_SETTINGS: EmulatorSettings = {
   resolution: "auto",
   zoom: "auto",
   rotation: 0,
-  filter: "linear",
+  filter: "none",
   showFps: false,
   pureWings: false,
   speed: "1",
@@ -421,7 +422,7 @@ export function SettingsView(props: SettingsViewProps) {
       } else if (row === 1) {
         s.pureWings = !s.pureWings;
       } else if (row === 2) {
-        s.filter = s.filter === "point" ? "linear" : "point";
+        s.filter = stepScreenFilter(s.filter, dir);
       } else if (row === 3) {
         const zooms = ["auto", "1", "fit"];
         const i = zooms.indexOf(s.zoom);
@@ -431,7 +432,7 @@ export function SettingsView(props: SettingsViewProps) {
       } else if (row === 5) {
         s.rotation = (s.rotation + dir + 4) % 4;
       } else if (row === 6) {
-        const res = ["auto", "240x320", "320x240", "176x220"];
+        const res = ["auto", "240x320", "320x240", "320x480", "176x220"];
         const i = res.indexOf(s.resolution);
         s.resolution = res[((i >= 0 ? i : 0) + dir + res.length) % res.length];
       }
@@ -576,12 +577,12 @@ export function SettingsView(props: SettingsViewProps) {
       </SetRow>
     ),
     last => (
-      <SetRow idx={2} label="纹理滤镜" last={last}>
+      <SetRow idx={2} label="画面滤镜" last={last}>
         <SegControl
           theme={th()}
-          current={settings().filter || "linear"}
+          current={canonicalScreenFilter(settings().filter)}
           onSelect={v => { setSelectedRow(2); applyField("filter", v); }}
-          options={[{ label: "双线性", value: "linear" }, { label: "点采", value: "point" }]}
+          options={SCREEN_FILTER_OPTIONS}
         />
       </SetRow>
     ),
@@ -616,7 +617,7 @@ export function SettingsView(props: SettingsViewProps) {
           theme={th()}
           current={settings().resolution}
           onSelect={v => { setSelectedRow(6); applyField("resolution", v); }}
-          options={[{ label: "自动", value: "auto" }, { label: "240×320", value: "240x320" }, { label: "320×240", value: "320x240" }]}
+          options={[{ label: "自动", value: "auto" }, { label: "240×320", value: "240x320" }, { label: "320×240", value: "320x240" }, { label: "320×480", value: "320x480" }]}
         />
       </SetRow>
     ),

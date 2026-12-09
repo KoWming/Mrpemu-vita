@@ -40,6 +40,13 @@ pub enum Event {
     MouseDown(Coords),
     MouseUp(Coords),
     MouseMove(Coords),
+    /// Raw Mythroad `mr_event(code, param0, param1)` delivered directly to the
+    /// guest (e.g., MopO ESB control `2010` and sub-module launch `2000`).
+    Custom {
+        code: i32,
+        param0: i32,
+        param1: i32,
+    },
 }
 
 #[repr(u32)]

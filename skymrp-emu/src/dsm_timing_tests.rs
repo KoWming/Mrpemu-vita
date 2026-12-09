@@ -130,6 +130,141 @@ fn zero_interval_adds_no_sleep_and_positive_overdue_yield_is_cancellable() {
 }
 
 #[test]
+fn high_frequency_clock_polling_has_zero_submicrosecond_truncation_drift() {
+    let env = environment();
+    let wall_start = Instant::now();
+    let virt_start_ns = env.current_time_nanos();
+    let target = Duration::from_millis(35);
+    let mut polls = 0usize;
+    while wall_start.elapsed() < target {
+        let _ = env.current_time_millis();
+        polls += 1;
+    }
+    let virt_elapsed_ns = env.current_time_nanos().saturating_sub(virt_start_ns);
+    let wall_elapsed_ns = wall_start.elapsed().as_nanos();
+    assert!(polls > 1_000, "expected high-frequency sub-microsecond/microsecond polling, got {polls}");
+    let abs_diff_ns = virt_elapsed_ns.abs_diff(wall_elapsed_ns);
+    // Difference is bounded solely by the gap between the last `Instant::now()` inside
+    // `current_time_nanos()` and `wall_start.elapsed()` (< 2 ms even under CI load).
+    assert!(
+        abs_diff_ns < 2_000_000,
+        "virtual clock drifted under {polls} tight polls: virt_ns={virt_elapsed_ns} wall_ns={wall_elapsed_ns} diff_ns={abs_diff_ns}"
+    );
+}
+
+#[test]
+fn jit_mid_batch_mr_get_time_stays_live_with_mr_timer_start() {
+    let mut env = environment();
+    let _ = env.cpu.set_jit_enabled_with_mem(true, &mut env.mem);
+
+    // Reproduce Mythroad `mrc_timerSetTimeEx` inside a single guest callback under JIT:
+    //   1. sleep 25ms inside guest batch
+    //   2. t_before_arm = mr_getTime()
+    //   3. mr_timerStop()
+    //   4. mr_timerStart(50)
+    // `t_before_arm` MUST reflect the 25ms elapsed work (not a stale batch-start slot),
+    // matching `mr_timer_start_time` within <= 2ms so `mrc_timerTimeout` never sees a
+    // phantom positive overrun.
+    let recorded: MutPtr<u32> = env.mem.alloc(8).cast();
+    env.mem.write(recorded + 0, 0);
+    env.mem.write(recorded + 1, 0);
+    let table = env.syscall.function_table_ptr();
+    let get_time: u32 = env.mem.read(table + 33);
+    let timer_stop: u32 = env.mem.read(table + 32);
+    let timer_start: u32 = env.mem.read(table + 31);
+    let sleep: u32 = env.mem.read(table + 36);
+
+    let mut words = vec![0xe92d4030, 0xe59f4000]; // PUSH {r4,r5,lr}; LDR r4,[pc,#lit]
+    let mut relocations = vec![(1, recorded.to_bits())];
+    emit_call(&mut words, &mut relocations, get_time, None);
+    words.push(0xe5840000); // STR r0, [r4, #0] (t0)
+    emit_call(&mut words, &mut relocations, sleep, Some(25));
+    emit_call(&mut words, &mut relocations, get_time, None);
+    words.push(0xe5840004); // STR r0, [r4, #4] (t_before_arm)
+    emit_call(&mut words, &mut relocations, timer_stop, None);
+    emit_call(&mut words, &mut relocations, timer_start, Some(50));
+    words.extend([0xe3a00000, 0xe8bd8030]); // MOV r0,#0; POP {r4,r5,pc}
+    for (instruction, value) in relocations {
+        let offset = (words.len() - instruction - 2) * 4;
+        assert!(offset < 4096);
+        words[instruction] |= offset as u32;
+        words.push(value);
+    }
+    env.mythroad.state.mr_timer_function = code(&mut env, &words);
+    fire_once(&mut env);
+
+    let t0 = env.mem.read(recorded + 0);
+    let t_before_arm = env.mem.read(recorded + 1);
+    let arm_time = env.mythroad.state.mr_timer_start_time;
+    assert!(
+        t_before_arm.wrapping_sub(t0) >= 20,
+        "mr_getTime() must advance live inside a JIT callback: t0={t0}, t_before_arm={t_before_arm}"
+    );
+    assert!(
+        arm_time.wrapping_sub(t_before_arm) <= 5,
+        "mr_getTime() before mr_timerStart must match mr_timer_start_time without stale-slot skew: t_before_arm={t_before_arm}, arm_time={arm_time}"
+    );
+}
+
+#[test]
+fn offline_jit_uses_native_get_time_while_strict_live_clock_uses_svc() {
+    struct LockstepGuard;
+    impl Drop for LockstepGuard {
+        fn drop(&mut self) {
+            crate::cpu::jit::set_test_native_lockstep(false);
+        }
+    }
+    let _guard = LockstepGuard;
+    crate::cpu::jit::set_test_native_lockstep(true);
+
+    struct ClockHost {
+        jit: bool,
+        strict: bool,
+    }
+    impl Host for ClockHost {
+        fn present_rgb565(&mut self, _: &[u8], _: u32, _: u32) {}
+        fn should_stop(&mut self) -> bool { false }
+        fn jit_enabled(&self) -> bool { self.jit }
+        fn strict_live_clock(&self) -> bool { self.strict }
+    }
+    let make_env = |jit: bool, strict: bool, label: &str| {
+        let dir = fixture_dir(label);
+        let mut package = b"MRPG".to_vec();
+        package.extend_from_slice(&232u32.to_le_bytes());
+        package.resize(240, 0);
+        package[8..12].copy_from_slice(&240u32.to_le_bytes());
+        let path = dir.join("clock.mrp");
+        std::fs::write(&path, package).unwrap();
+        let options = options::Options::default();
+        let window = window::Window::hosted(Box::new(ClockHost { jit, strict }), &options);
+        Environment::with_window(path, options, window).unwrap()
+    };
+
+    // Offline JIT session must install the 2-instruction native `ldr r0, [pc, #56]; bx lr` stub.
+    let offline_jit = make_env(true, false, "clock-offline-jit");
+    let table_off = offline_jit.syscall.function_table_ptr();
+    let get_time_off: u32 = offline_jit.mem.read(table_off + 33);
+    let insn0_off: u32 = offline_jit.mem.read(MutPtr::from_bits(get_time_off));
+    assert_eq!(insn0_off, 0xe59f_0038, "offline JIT must use native mr_getTime stub, got {insn0_off:#x}");
+
+    // Strict live-clock JIT session (e.g. MopO online) must keep the SVC stub (`0xef......`).
+    let online_jit = make_env(true, true, "clock-online-jit");
+    let table_on = online_jit.syscall.function_table_ptr();
+    let get_time_on: u32 = online_jit.mem.read(table_on + 33);
+    let insn0_on: u32 = online_jit.mem.read(MutPtr::from_bits(get_time_on));
+    assert_eq!(insn0_on & 0xff00_0000, 0xef00_0000, "strict live clock must keep SVC mr_getTime stub, got {insn0_on:#x}");
+}
+
+#[test]
+fn default_user_info_matches_official_libmrpoid_identity() {
+    let info = crate::mythroad::MrUserInfo::default();
+    assert_eq!(&info.manufactory, b"skymp\0\0\0");
+    assert_eq!(&info.r#type, b"mopo\0\0\0\0");
+    assert_eq!(info.ver, 0x0606_5c76);
+    assert!(info.imsi.starts_with(b"46002"));
+}
+
+#[test]
 #[ignore = "requires GYMLS_MRP_PATH; copies package/runtime to a new project-local fixture before execution"]
 fn ignored_real_gymls_timer_path() {
     let source = std::path::PathBuf::from(std::env::var_os("GYMLS_MRP_PATH").expect("set GYMLS_MRP_PATH to a trusted gymls.mrp"));

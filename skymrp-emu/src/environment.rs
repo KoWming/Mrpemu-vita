@@ -38,7 +38,8 @@ pub struct Environment {
     pub mythroad: mythroad::Mythroad,
     pub startup_time: Instant,
     last_speed_check: std::cell::Cell<Instant>,
-    virtual_time_micros: std::cell::Cell<u64>,
+    virtual_time_nanos: std::cell::Cell<u128>,
+    vm_clock_paused: std::cell::Cell<bool>,
     // Shared by all nested run_call invocations, reset with each Environment.
     total_instructions: u64,
     total_svc: u64,
@@ -53,6 +54,8 @@ pub struct Environment {
     run_depth: u32,
     /// Start of the outermost host->guest entry, while one is in flight.
     call_started: Option<Instant>,
+    /// Whether the live stall watchdog has already dumped register state for the active call.
+    stall_logged: bool,
     /// Last time events were dispatched from inside a blocked guest call.
     last_blocked_event_pump: Instant,
     /// Serializes guest event and timer callbacks; polling can still enqueue input.
@@ -129,7 +132,16 @@ impl Environment {
 
         let mythroad = mythroad::Mythroad::new(&mut mem, options.screen_size);
         syscall.setup_stubs(&mut mem, &mythroad);
-        syscall.set_native_get_time(&mut mem, cpu.jit_enabled());
+        #[cfg(feature = "embedded")]
+        let strict_live_clock = window.strict_live_clock();
+        #[cfg(not(feature = "embedded"))]
+        let strict_live_clock = false;
+        // Ordinary offline JIT sessions use the 2-instruction native RAM-slot stub for
+        // zero-SVC `mr_getTime()` reads (synced before every CPU batch and after every SVC).
+        // Live online sessions (`strict_live_clock == true`, e.g. MopO) route `mr_getTime`
+        // through the inline `svc_get_time` fast path matching official `libmrpoid.so` live
+        // `gettimeofday()` semantics so intra-batch timer cadence stays exact against servers.
+        syscall.set_native_get_time(&mut mem, cpu.jit_enabled() && !strict_live_clock);
         stack::prep_stack_for_start(&mut mem, &mut cpu);
         let libc_state = Default::default();
 
@@ -160,7 +172,8 @@ impl Environment {
             mythroad,
             startup_time: now,
             last_speed_check: std::cell::Cell::new(now),
-            virtual_time_micros: std::cell::Cell::new(0),
+            virtual_time_nanos: std::cell::Cell::new(0),
+            vm_clock_paused: std::cell::Cell::new(false),
             total_instructions: 0,
             total_svc: 0,
             next_cpu_progress: CPU_PROGRESS_INTERVAL,
@@ -172,6 +185,7 @@ impl Environment {
             last_svc_report: now,
             run_depth: 0,
             call_started: None,
+            stall_logged: false,
             last_blocked_event_pump: now,
             dispatching_events: false,
             deferred_event: None,
@@ -418,11 +432,13 @@ impl Environment {
         self.run_depth += 1;
         if self.run_depth == 1 {
             self.call_started = Some(started);
+            self.stall_logged = false;
         }
         let result = self.run_inner(false);
         self.run_depth -= 1;
         if self.run_depth == 0 {
             self.call_started = None;
+            self.stall_logged = false;
         }
         let elapsed = started.elapsed();
         if elapsed >= std::time::Duration::from_millis(1000) {
@@ -483,7 +499,7 @@ impl Environment {
         mythroad::network::poll_dns_callbacks(self)?;
 
         if self.mythroad.editbox.is_some() {
-            self.refresh_editbox();
+            self.refresh_editbox_if_needed();
         }
 
         dsm::mr_timer(self)?;
@@ -549,14 +565,23 @@ impl Environment {
                 Event::AppWillEnterBackground => {
                     let previous = self.mythroad.state.mr_state.get(&self.mem);
                     dsm::mr_pause_app(self)?;
+                    let now_paused = self.mythroad.state.mr_state.get(&self.mem) == mythroad::MrRunState::Pause as u32;
+                    let timer_runs_while_paused =
+                        self.mythroad.state.mr_timer_run_without_pause.get(&self.mem) != 0;
+                    if now_paused && !timer_runs_while_paused {
+                        let _ = self.current_time_nanos();
+                        self.vm_clock_paused.set(true);
+                    }
                     #[cfg(feature = "embedded")]
-                    if previous != mythroad::MrRunState::Pause as u32
-                        && self.mythroad.state.mr_state.get(&self.mem) == mythroad::MrRunState::Pause as u32 {
+                    if previous != mythroad::MrRunState::Pause as u32 && now_paused {
                         self.window.on_paused(true);
                     }
                     continue;
                 }
                 Event::AppDidEnterForeground => {
+                    if self.vm_clock_paused.replace(false) {
+                        self.last_speed_check.set(Instant::now());
+                    }
                     let previous = self.mythroad.state.mr_state.get(&self.mem);
                     dsm::mr_resume_app(self)?;
                     #[cfg(feature = "embedded")]
@@ -564,6 +589,10 @@ impl Environment {
                         && self.mythroad.state.mr_state.get(&self.mem) == mythroad::MrRunState::Run as u32 {
                         self.window.on_paused(false);
                     }
+                    continue;
+                }
+                Event::Custom { code, param0, param1 } => {
+                    dsm::mr_event(self, code, param0, param1)?;
                     continue;
                 }
                 _ => {}
@@ -574,10 +603,14 @@ impl Environment {
                 match result {
                     editbox::EditResult::Ok => {
                         self.window.stop_text_input();
+                        #[cfg(feature = "embedded")]
+                        self.window.notify_text_input_stopped();
                         dsm::mr_event(self, dsm::MR_DIALOG_EVENT, dsm::MR_DIALOG_KEY_OK, 0)?;
                     }
                     editbox::EditResult::Cancel => {
                         self.window.stop_text_input();
+                        #[cfg(feature = "embedded")]
+                        self.window.notify_text_input_stopped();
                         dsm::mr_event(self, dsm::MR_DIALOG_EVENT, dsm::MR_DIALOG_KEY_CANCEL, 0)?;
                     }
                     editbox::EditResult::None => {}
@@ -586,7 +619,10 @@ impl Environment {
             }
 
             match event {
-                Event::Quit | Event::AppWillEnterBackground | Event::AppDidEnterForeground => {
+                Event::Quit
+                | Event::AppWillEnterBackground
+                | Event::AppDidEnterForeground
+                | Event::Custom { .. } => {
                     unreachable!()
                 }
                 Event::KeyDown(key) => {
@@ -660,14 +696,22 @@ impl Environment {
         let mut editbox = self.mythroad.editbox.take().unwrap();
         let result = editbox.handle_event(event, &self.window);
         mythroad::write_edit_text(self, editbox.text());
-        self.render_editbox(&mut editbox);
+        if editbox.tick_needs_render().0 {
+            self.render_editbox(&mut editbox);
+        }
         self.mythroad.editbox = Some(editbox);
         result
     }
 
-    fn refresh_editbox(&mut self) {
+    fn refresh_editbox_if_needed(&mut self) {
         let mut editbox = self.mythroad.editbox.take().unwrap();
-        self.render_editbox(&mut editbox);
+        let (needs_render, text_changed) = editbox.tick_needs_render();
+        if text_changed {
+            mythroad::write_edit_text(self, editbox.text());
+        }
+        if needs_render {
+            self.render_editbox(&mut editbox);
+        }
         self.mythroad.editbox = Some(editbox);
     }
 
@@ -690,24 +734,42 @@ impl Environment {
         1.0
     }
 
-    pub fn current_time_millis(&self) -> u32 {
+    pub(crate) fn current_time_nanos(&self) -> u128 {
         let now = Instant::now();
         let last = self.last_speed_check.get();
         let elapsed = now.saturating_duration_since(last);
         if !elapsed.is_zero() {
             self.last_speed_check.set(now);
-            let speed = self.speed_multiplier() as f64;
-            let added_micros = (elapsed.as_micros() as f64 * speed) as u64;
-            self.virtual_time_micros.set(self.virtual_time_micros.get().saturating_add(added_micros));
+            if !self.vm_clock_paused.get() {
+                let raw_nanos = elapsed.as_nanos();
+                let speed = self.speed_multiplier();
+                let added_nanos = if (speed - 1.0).abs() <= 1e-6 {
+                    raw_nanos
+                } else {
+                    (raw_nanos as f64 * (speed as f64)) as u128
+                };
+                self.virtual_time_nanos
+                    .set(self.virtual_time_nanos.get().saturating_add(added_nanos));
+            }
         }
-        (self.virtual_time_micros.get() / 1000) as u32
+        self.virtual_time_nanos.get()
+    }
+
+    pub fn current_time_millis(&self) -> u32 {
+        (self.current_time_nanos() / 1_000_000) as u32
+    }
+
+    #[inline]
+    pub(crate) fn sync_guest_time_nanos(&mut self) -> (u128, u32) {
+        let nanos = self.current_time_nanos();
+        let time_ms = (nanos / 1_000_000) as u32;
+        self.syscall.sync_guest_time_slot(&mut self.mem, time_ms);
+        (nanos, time_ms)
     }
 
     #[inline]
     pub(crate) fn sync_guest_time_millis(&mut self) -> u32 {
-        let time_ms = self.current_time_millis();
-        self.syscall.sync_guest_time_slot(&mut self.mem, time_ms);
-        time_ms
+        self.sync_guest_time_nanos().1
     }
 
     #[cfg(test)]
@@ -727,18 +789,46 @@ impl Environment {
     #[cfg(not(target_os = "emscripten"))]
     fn event_loop_sleep_duration(&self) -> Duration {
         #[cfg(feature = "embedded")]
-        const MAX_SLEEP: Duration = Duration::from_millis(50);
+        const BASE_MAX_SLEEP: Duration = Duration::from_millis(50);
         #[cfg(not(feature = "embedded"))]
-        const MAX_SLEEP: Duration = Duration::from_millis(1000 / 60);
+        const BASE_MAX_SLEEP: Duration = Duration::from_millis(1000 / 60);
 
-        if self.has_pending_events() || self.mythroad.state.network.has_pending_dns_callbacks() {
+        let mut max_sleep = if self
+            .mythroad
+            .editbox
+            .as_ref()
+            .is_some_and(editbox::EditBox::is_delete_repeating)
+        {
+            BASE_MAX_SLEEP.min(Duration::from_millis(16))
+        } else {
+            BASE_MAX_SLEEP
+        };
+        if self.mythroad.state.network.has_in_flight_network() {
+            max_sleep = max_sleep.min(Duration::from_millis(8));
+        }
+
+        if self.has_pending_events() || self.mythroad.state.network.has_pending_network_events() {
             return Duration::ZERO;
         }
 
         if self.mythroad.state.mr_timer_state.get(&self.mem)
             != mythroad::MrTimerState::Running as u32
         {
-            return MAX_SLEEP;
+            return max_sleep;
+        }
+
+        let speed = self.speed_multiplier().clamp(0.1, 10.0);
+        if let Some(remaining_virtual_ns) = self.mythroad.state.timer_remaining_nanos(self) {
+            if remaining_virtual_ns == 0 {
+                return Duration::ZERO;
+            }
+            let remaining_real_ns = if (speed - 1.0).abs() <= 1e-6 {
+                remaining_virtual_ns
+            } else {
+                ((remaining_virtual_ns as f64) / (speed as f64)).ceil() as u128
+            };
+            let remaining = Duration::from_nanos(remaining_real_ns.min(u64::MAX as u128) as u64);
+            return remaining.min(max_sleep);
         }
 
         let elapsed = dsm::mr_get_time(self).wrapping_sub(self.mythroad.state.mr_timer_start_time);
@@ -747,10 +837,9 @@ impl Environment {
         }
 
         let remaining_virtual_ms = self.mythroad.state.mr_timer_interval - elapsed;
-        let speed = self.speed_multiplier().clamp(0.1, 10.0);
         let remaining_real_ms = ((remaining_virtual_ms as f32) / speed).ceil() as u64;
         let remaining = Duration::from_millis(remaining_real_ms);
-        remaining.min(MAX_SLEEP)
+        remaining.min(max_sleep)
     }
 
     pub fn sleep(&mut self, duration: Duration) -> CallResult<()> {
@@ -811,6 +900,34 @@ impl Environment {
                 }
                 if self.total_instructions >= self.next_cpu_progress {
                     self.next_cpu_progress = self.total_instructions + CPU_PROGRESS_INTERVAL;
+                    if !self.stall_logged
+                        && self.call_started.is_some_and(|s| s.elapsed() >= Duration::from_secs(5))
+                    {
+                        self.stall_logged = true;
+                        let pc = self.cpu.reg(cpu::Cpu::PC);
+                        let cpsr = self.cpu.cpsr();
+                        let thumb = (cpsr & cpu::Cpu::CPSR_THUMB) != 0;
+                        let inst = if thumb && pc <= mem::LINEAR_MEMORY_SIZE - 2 {
+                            u32::from(self.mem.read::<u16, false>(mem::ConstPtr::from_bits(pc & !1)))
+                        } else if !thumb && pc <= mem::LINEAR_MEMORY_SIZE - 4 {
+                            self.mem.read::<u32, false>(mem::ConstPtr::from_bits(pc & !3))
+                        } else {
+                            0
+                        };
+                        log!(
+                            "Stall watchdog: single host->guest call >5s pc={:#x} thumb={} inst={:#010x} lr={:#x} sp={:#x} cpsr={:#x} r0={:#x} r1={:#x} r2={:#x} r3={:#x}",
+                            pc,
+                            thumb,
+                            inst,
+                            self.cpu.reg(cpu::Cpu::LR),
+                            self.cpu.reg(cpu::Cpu::SP),
+                            cpsr,
+                            self.cpu.reg(0),
+                            self.cpu.reg(1),
+                            self.cpu.reg(2),
+                            self.cpu.reg(3),
+                        );
+                    }
                     #[cfg(feature = "embedded")]
                     self.window.on_cpu_progress(self.total_instructions, self.total_svc);
                     #[cfg(feature = "embedded")]

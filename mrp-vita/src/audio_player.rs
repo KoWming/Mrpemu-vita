@@ -2303,17 +2303,25 @@ mod tests {
     #[test]
     fn test_chime_pcm_is_unclipped_and_block_continuous() {
         let _guard = TEST_AUDIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        stop_all();
-        set_audio_enabled(true);
-        set_audio_volume(100);
-        play_test_chime();
-        let expected = VOICES.lock().unwrap()[0].samples.clone();
-        let mut rendered = Vec::new();
-        let mut block = [0i16; 2048];
-        while rendered.len() < expected.len() {
-            render_audio_block(&mut block);
-            rendered.extend_from_slice(&block);
-        }
+        let (expected, rendered) = loop {
+            stop_all();
+            set_audio_enabled(true);
+            set_audio_volume(100);
+            let gen_before = AUDIO_GENERATION.load(Ordering::Acquire);
+            play_test_chime();
+            let Some(expected) = VOICES.lock().unwrap().first().map(|v| v.samples.clone()) else {
+                continue;
+            };
+            let mut rendered = Vec::new();
+            let mut block = [0i16; 2048];
+            while rendered.len() < expected.len() {
+                render_audio_block(&mut block);
+                rendered.extend_from_slice(&block);
+            }
+            if AUDIO_GENERATION.load(Ordering::Acquire) == gen_before {
+                break (expected, rendered);
+            }
+        };
         assert_eq!(&rendered[..expected.len()], expected.as_slice(), "grain boundaries must not alter chime PCM");
         assert!(rendered[expected.len()..].iter().all(|&s| s == 0));
         let peak = rendered.iter().map(|&s| (s as i32).abs()).max().unwrap();

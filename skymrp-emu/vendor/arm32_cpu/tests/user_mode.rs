@@ -681,3 +681,42 @@ fn arm_byte_and_halfword_encodings_remain_distinct() {
     );
     assert_eq!(memory.inner.r16(0x102), 0xff80);
 }
+
+#[test]
+fn arm_mov_pc_interworks_and_arm_branches_align_pc_to_4_bytes() {
+    // ARMv7 MOV pc, lr with odd target switches to Thumb; even halfword target aligns & !3 in ARM.
+    for &(lr, expected_pc, expected_thumb) in &[
+        (0x200u32, 0x200u32, false),
+        (0x201u32, 0x200u32, true),
+        (0x202u32, 0x200u32, false),
+        (0x203u32, 0x202u32, true),
+    ] {
+        let mut memory = ExampleMem::new_with_data(&0xe1a0_f00eu32.to_le_bytes()); // mov pc, lr
+        let mut cpu = Cpu::new();
+        cpu.reg_set(Mode::User, reg::CPSR, 0x3800_0010);
+        cpu.reg_set(Mode::User, reg::LR, lr);
+        assert!(cpu.step(&mut memory));
+        assert_eq!(cpu.reg_get(Mode::User, reg::PC), expected_pc, "mov pc, lr={lr:#x}");
+        assert_eq!(cpu.thumb_mode(), expected_thumb, "mov pc, lr={lr:#x}");
+    }
+
+    // BX, LDR pc, and LDM {pc} with bit1=1, bit0=0 must clear bit1 when targeting ARM mode.
+    for &(instruction, is_mem) in &[
+        (0xe12f_ff1eu32, false), // bx lr
+        (0xe590_f000u32, true),  // ldr pc, [r0]
+        (0xe890_8000u32, true),  // ldmia r0, {pc}
+    ] {
+        let mut memory = TracedMemory::default();
+        memory.inner.w32(0, instruction);
+        if is_mem {
+            memory.inner.w32(0x100, 0x202);
+        }
+        let mut cpu = Cpu::new();
+        cpu.reg_set(Mode::User, reg::CPSR, 0x3800_0010);
+        cpu.reg_set(Mode::User, 0, 0x100);
+        cpu.reg_set(Mode::User, reg::LR, 0x202);
+        assert!(cpu.step(&mut memory));
+        assert!(!cpu.thumb_mode(), "inst={instruction:#010x}");
+        assert_eq!(cpu.reg_get(Mode::User, reg::PC), 0x200, "inst={instruction:#010x}");
+    }
+}

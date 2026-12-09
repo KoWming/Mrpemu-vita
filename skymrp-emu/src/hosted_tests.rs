@@ -162,3 +162,54 @@ fn invalid_package_returns_error_without_started() {
     assert!(run_hosted(path, Probe { state: state.clone(), polls: 0, checks: 0, spin: false }).is_err());
     assert!(!state.lock().unwrap().started);
 }
+
+#[test]
+fn start_mrp_param_encodes_exact_1868_byte_abi_layout() {
+    use crate::{StartMrpDepend, StartMrpParam, START_MRP_PARAM_LEN};
+    let param = StartMrpParam {
+        node_type: 1,
+        url: String::new(),
+        ext_id: 59392,
+        entry_code: 124928,
+        arg: 2,
+        arg1: 0,
+        unload_flag: 16,
+        mrp_name: "tlbb.mrp".to_owned(),
+        depends: vec![
+            StartMrpDepend { mrp_name: "font.mrp".to_owned(), ext_id: 8704 },
+            StartMrpDepend { mrp_name: "directpay.mrp".to_owned(), ext_id: 15872 },
+        ],
+    };
+    let buf = param.encode_1868();
+    assert_eq!(buf.len(), START_MRP_PARAM_LEN);
+    assert_eq!(u16::from_le_bytes([buf[0x00], buf[0x01]]), 1);
+    assert_eq!(u16::from_le_bytes([buf[0x82], buf[0x83]]), 59392);
+    assert_eq!(u32::from_le_bytes([buf[0x84], buf[0x85], buf[0x86], buf[0x87]]), 124928);
+    assert_eq!(u32::from_le_bytes([buf[0x88], buf[0x89], buf[0x8a], buf[0x8b]]), 2);
+    assert_eq!(u32::from_le_bytes([buf[0x8c], buf[0x8d], buf[0x8e], buf[0x8f]]), 0);
+    assert_eq!(buf[0x90], 16);
+    assert_eq!(&buf[0x91..0x91 + 9], b"tlbb.mrp\0");
+    assert_eq!(&buf[0xba..0xba + 9], b"font.mrp\0");
+    assert_eq!(u16::from_le_bytes([buf[0xba + 40], buf[0xba + 41]]), 8704);
+    assert_eq!(&buf[0xba + 42..0xba + 42 + 14], b"directpay.mrp\0");
+    assert_eq!(u16::from_le_bytes([buf[0xba + 82], buf[0xba + 83]]), 15872);
+}
+
+#[test]
+fn hosted_respects_custom_320x480_screen_size() {
+    struct SizeProbe { seen: Arc<Mutex<Option<(u32, u32, usize)>>>, polls: usize }
+    impl Host for SizeProbe {
+        fn screen_size(&self) -> (u32, u32) { (320, 480) }
+        fn present_rgb565(&mut self, pixels: &[u8], width: u32, height: u32) {
+            *self.seen.lock().unwrap() = Some((width, height, pixels.len()));
+        }
+        fn poll_event(&mut self) -> Option<Event> {
+            self.polls += 1;
+            if self.polls > 2 { Some(Event::Quit) } else { None }
+        }
+    }
+    let seen = Arc::new(Mutex::new(None));
+    let res = run_hosted(fixture(false), SizeProbe { seen: seen.clone(), polls: 0 });
+    assert_eq!(res, Ok(RunOutcome::Stopped));
+    assert_eq!(*seen.lock().unwrap(), Some((320, 480, 320 * 480 * 2)));
+}

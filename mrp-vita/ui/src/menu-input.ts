@@ -8,7 +8,7 @@ export const MENU_BUTTON = {
   down: 0x0040, left: 0x0080, l: 0x0100, r: 0x0200,
   triangle: 0x1000, confirm: 0x2000, cancel: 0x4000, square: 0x8000,
 } as const;
-export type MenuMode = "list" | "detail" | "help" | "instructions" | "stop" | "store" | "settings";
+export type MenuMode = "list" | "detail" | "help" | "instructions" | "stop" | "store" | "settings" | "mopo";
 export interface MenuState { mode: MenuMode; offset: number; choice: number }
 export const initialMenu = (): MenuState => ({ mode: "list", offset: 0, choice: 0 });
 export interface MenuContext {

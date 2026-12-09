@@ -284,9 +284,22 @@ pub unsafe fn begin_frame(clear: u32) {
 /// [`begin_frame`]. Raw `vita2d_start_drawing` callers are not tracked by this
 /// module and must pair their scene without using `present`.
 pub unsafe fn present() {
+    present_with_common_dialog(false);
+}
+
+/// Finish the scene, optionally pump PS Vita's `SceCommonDialog` (such as
+/// `SceImeDialog`) between `vita2d_end_drawing` and `vita2d_swap_buffers`,
+/// then queue the buffer swap.
+pub unsafe fn present_with_common_dialog(update_dialog: bool) {
     assert!(SCENE_OPEN, "no vita2d scene is open");
     vita2d_disable_clipping();
     vita2d_end_drawing();
+    if update_dialog {
+        extern "C" {
+            fn vita2d_common_dialog_update() -> core::ffi::c_int;
+        }
+        let _ = vita2d_common_dialog_update();
+    }
     vita2d_swap_buffers();
     SCENE_OPEN = false;
     GPU_IDLE = false;

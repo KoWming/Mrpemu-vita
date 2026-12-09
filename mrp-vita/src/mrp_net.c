@@ -29,18 +29,22 @@ int mrp_net_init(void) {
         // Log/continue
     }
 
-    const int POOL_SIZE = 1024 * 1024;
+    int pool_size = 2 * 1024 * 1024;
     if (!s_net_pool) {
-        s_net_pool = malloc(POOL_SIZE);
+        s_net_pool = malloc(pool_size);
         if (!s_net_pool) {
-            __atomic_store_n(&s_net_lock, 0, __ATOMIC_RELEASE);
-            return -1;
+            pool_size = 1024 * 1024;
+            s_net_pool = malloc(pool_size);
+            if (!s_net_pool) {
+                __atomic_store_n(&s_net_lock, 0, __ATOMIC_RELEASE);
+                return -1;
+            }
         }
     }
 
     SceNetInitParam param;
     param.memory = s_net_pool;
-    param.size = POOL_SIZE;
+    param.size = pool_size;
     param.flags = 0;
     ret = sceNetInit(&param);
     // Ignore already inited (0x80410110)
@@ -144,6 +148,97 @@ int mrp_http_get(const char *url, void **out_buf, size_t *out_len, long *status_
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Accept: */*");
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+
+    CURLcode res = curl_easy_perform(curl);
+    long http_status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
+    if (status_code) *status_code = http_status;
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK) {
+        if (buf.data) free(buf.data);
+        if (err_buf && err_len > 0) {
+            snprintf(err_buf, err_len, "curl error %d: %s", (int)res, curl_easy_strerror(res));
+        }
+        return (int)res;
+    }
+
+    if (http_status < 200 || http_status >= 300) {
+        if (buf.data) free(buf.data);
+        if (err_buf && err_len > 0) {
+            snprintf(err_buf, err_len, "HTTP status %ld", http_status);
+        }
+        return -3;
+    }
+
+    if (out_buf) *out_buf = buf.data;
+    if (out_len) *out_len = buf.size;
+    return 0;
+}
+
+int mrp_http_post(
+    const char *url,
+    const void *body,
+    size_t body_len,
+    const char *content_type,
+    const char *host_header,
+    void **out_buf,
+    size_t *out_len,
+    long *status_code,
+    char *err_buf,
+    size_t err_len
+) {
+    if (err_buf && err_len > 0) err_buf[0] = '\0';
+    if (status_code) *status_code = 0;
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+
+    if (!url || (!body && body_len > 0)) {
+        if (err_buf && err_len > 0) snprintf(err_buf, err_len, "invalid arguments");
+        return -1;
+    }
+    if (mrp_net_init() < 0) {
+        if (err_buf && err_len > 0) snprintf(err_buf, err_len, "network stack init failed");
+        return -1;
+    }
+
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        if (err_buf && err_len > 0) snprintf(err_buf, err_len, "curl_easy_init failed");
+        return -2;
+    }
+
+    mrp_buffer buf = { NULL, 0, 0 };
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Apache-HttpClient/UNAVAILABLE (java 1.4)");
+    curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body ? body : "");
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)body_len);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, mrp_curl_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
+
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Accept: */*");
+    headers = curl_slist_append(headers, "Expect:");
+    headers = curl_slist_append(headers, "Connection: Close");
+    if (content_type && content_type[0] != '\0') {
+        char ct_hdr[128];
+        snprintf(ct_hdr, sizeof(ct_hdr), "Content-Type: %s", content_type);
+        headers = curl_slist_append(headers, ct_hdr);
+    }
+    if (host_header && host_header[0] != '\0') {
+        char h_hdr[128];
+        snprintf(h_hdr, sizeof(h_hdr), "Host: %s", host_header);
+        headers = curl_slist_append(headers, h_hdr);
+    }
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 
     CURLcode res = curl_easy_perform(curl);

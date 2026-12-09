@@ -242,8 +242,10 @@ impl Cpu {
                 if link == 1 {
                     self.reg[reg::LR] = pc.wrapping_add(4);
                 }
-                self.reg[reg::PC] = new_pc & !1u32;
-                self.reg[reg::CPSR] = cpsr.set_bit(cpsr::T, 1, new_pc.get_bit(0));
+                let new_t = new_pc.get_bit(0);
+                let mask = if new_t == 0 { !3u32 } else { !1u32 };
+                self.reg[reg::PC] = new_pc & mask;
+                self.reg[reg::CPSR] = cpsr.set_bit(cpsr::T, 1, new_t);
             }
             Branch => {
                 let offset = inst.extract(0, 24);
@@ -368,7 +370,22 @@ impl Cpu {
 
                 match opcode {
                     0x8 | 0x9 | 0xA | 0xB => (), // no writeback
-                    _ => self.reg[rd] = res,
+                    _ => {
+                        if rd == reg::PC {
+                            if s == 1 {
+                                let new_t = self.reg[reg::CPSR].get_bit(cpsr::T);
+                                self.reg[reg::PC] = res & if new_t == 0 { !3u32 } else { !1u32 };
+                            } else {
+                                // ARMv7 ALUWritePC -> BXWritePC: interworking on bit 0,
+                                // 4-byte aligned in ARM state, 2-byte aligned in Thumb state.
+                                let new_t = res.get_bit(0);
+                                self.reg[reg::CPSR] = cpsr.set_bit(cpsr::T, 1, new_t);
+                                self.reg[reg::PC] = res & if new_t == 0 { !3u32 } else { !1u32 };
+                            }
+                        } else {
+                            self.reg[rd] = res;
+                        }
+                    }
                 }
             }
             PsrImm | PsrReg => {
@@ -567,8 +584,9 @@ impl Cpu {
                         mmu.r8(addr) as u32
                     };
                     if rd == reg::PC && b == 0 {
-                        self.reg[reg::CPSR] = cpsr.set_bit(cpsr::T, 1, self.reg[rd].get_bit(0));
-                        self.reg[rd] &= !1;
+                        let new_t = self.reg[rd].get_bit(0);
+                        self.reg[reg::CPSR] = cpsr.set_bit(cpsr::T, 1, new_t);
+                        self.reg[rd] &= if new_t == 0 { !3u32 } else { !1u32 };
                     }
                 };
 
@@ -716,10 +734,12 @@ impl Cpu {
                             if r == reg::PC && s == 1 {
                                 let spsr = self.reg[reg::SPSR];
                                 self.reg.set(0, reg::CPSR, spsr);
+                                let new_t = self.reg[reg::CPSR].get_bit(cpsr::T);
+                                self.reg[r] &= if new_t == 0 { !3u32 } else { !1u32 };
                             } else if r == reg::PC {
-                                self.reg[reg::CPSR] =
-                                    cpsr.set_bit(cpsr::T, 1, self.reg[r].get_bit(0));
-                                self.reg[r] &= !1;
+                                let new_t = self.reg[r].get_bit(0);
+                                self.reg[reg::CPSR] = cpsr.set_bit(cpsr::T, 1, new_t);
+                                self.reg[r] &= if new_t == 0 { !3u32 } else { !1u32 };
                             }
                         };
                         rem -= 1u32 << r;

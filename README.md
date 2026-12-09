@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/KoWming/Mrpemu-vita/actions/workflows/release.yml"><img src="https://github.com/KoWming/Mrpemu-vita/actions/workflows/release.yml/badge.svg" alt="Build & Release PS Vita VPK" /></a>
-  <a href="https://github.com/KoWming/Mrpemu-vita/releases/latest"><img src="https://img.shields.io/github/v/release/KoWming/Mrpemu-vita?label=Latest%20VPK&color=007ec6&fallback=v01.20" alt="Latest VPK" /></a>
+  <a href="https://github.com/KoWming/Mrpemu-vita/releases/latest"><img src="https://img.shields.io/github/v/release/KoWming/Mrpemu-vita?label=Latest%20VPK&color=007ec6&fallback=v01.30" alt="Latest VPK" /></a>
   <img src="https://img.shields.io/badge/Platform-PS%20Vita%20(HENkaku%20%2F%20Vita3K)-007ec6?logo=playstationvita&logoColor=white" alt="Platform" />
   <img src="https://img.shields.io/badge/Title%20ID-MRPVITA01-2ea44f" alt="Title ID" />
   <br />
@@ -50,6 +50,13 @@
   - **Core 2**：`48 kHz` 双缓冲硬件音频输出线程（`sceAudioOut`）与后台异步 MIDI/WAV 解码线程，音频合成零阻塞游戏帧。
 - **定制多复音 MIDI 与多格式音频引擎**：
   - 支持 SMF Format 0/1 全局节奏映射、GM 第 10 通道专用打击乐合成、`CC7/CC11` 通道混音平衡、最长 `90s` 完整 BGM 缓存、`RIFF WAVE`（`8/16/24/32-bit PCM`、`IMA-ADPCM`、`MS-ADPCM`、`G.711 A-law/µ-law`）与透明 `gzip` 音频解包，内置消咔哒淡出与平滑软限幅器。
+- **官方冒泡网游独立专区与 1:1 运行机制还原**：
+  - 完整适配冒泡社区 HTTP + ESB 登录协议与 `mr_platEx` 官方扩展 ABI，支持在独立「冒泡网游」专区直连官服拉取 8 款经典冒泡网游（默认 `240×320`，可选 `320×480`）并自动补齐依赖包至 `mythroad/gwy/`，与普通单机画廊/游戏库互不干扰。
+  - 网游会话自动隔离 `2 MiB` 堆空间与实时时钟，普通单机游戏仍走 JIT 原生快速时间桩零损耗；账号、密码、用户 ID 与昵称全部通过独立密钥 AEAD 加密保存至 `mopo_account.json`。
+- **内置智能 T9 九宫格中文输入法**：
+  - 内置离线 T9 拼音引擎，支持多音节连拼、简拼与词语联想，覆盖 `拼 / abc / ABC / 123` 四模式、实时闪烁光标与长按退格快删；游戏内聊天与冒泡登录输入直接复用内置九宫格键盘，无需拉起系统弹窗。
+- **五款官方风格画面滤镜**：
+  - 提供 **无 / 高清 / 液晶 / 复古 / 质感** 五种显示滤镜，支持在「系统设置」及「游戏已暂停」快捷弹窗中即时切换；「无」滤镜启用零拷贝帧缓存直通上传，「液晶」滤镜采用 1:1 物理视口 3×3 RGB 子像素点阵渲染。
 - **高分屏 UI 与全功能掌机交互**：
   - 提供**白瓷（Ceramic）/ 柔雾（Silky）/ 曜石（Obsidian）**三套视觉主题、环形画廊与列表双视图、`A-Z` 拼音首字母快速索引。
   - 中央游戏视口支持直接触屏点击/滑动，左右两侧提供功能机实体键直觉映射与多点触控虚拟九宫格侧翼键盘（支持一键纯净黑边与左右手反转）。
@@ -63,7 +70,7 @@
 ## PS Vita 安装与运行说明
 
 ### 1. 安装 VPK
-1. 前往本仓库 [Releases](../../releases) 页面下载最新带版本号的安装包（如 `Mrpemu-vita-v01.20.vpk`）。
+1. 前往本仓库 [Releases](../../releases) 页面下载最新带版本号的安装包（如 `Mrpemu-vita-v01.30.vpk`）。
 2. 将 `.vpk` 传输至已变革（HENkaku / Enso）的 PS Vita，使用 **VitaShell** 安装后桌面即出现 **Mrpemu** 气泡。
 
 ### 2. 部署 `data.zip` 运行数据包（必读）
@@ -76,14 +83,16 @@
 ```text
 ux0:/data/Mrpemu/
 ├── config.json                  # 自动生成的模拟器配置文件
+├── mopo_account.json            # 加密保存的冒泡网游登录凭证（可选）
 ├── logs/                        # 运行诊断与性能日志目录
 └── mythroad/                    # 游戏与客体系统根目录
     ├── system/
     │   ├── gb12.uc2             # 12px Unicode 点阵字库
     │   └── gb16.uc2             # 16px Unicode 点阵字库（绝大多数游戏渲染中文必需）
+    ├── gwy/                     # 冒泡网游专属目录（通过「冒泡网游」专区自动下载管理）
     ├── .disk/
     │   └── c_root/              # 自动生成的客体 c:/ 盘持久化沙箱目录
-    └── <你的游戏>.mrp           # .mrp 应用文件放在此目录下（也可在内置在线商店直接下载）
+    └── <你的游戏>.mrp           # 普通单机 .mrp 应用放在此目录下（也可在内置在线商店直接下载）
 ```
 
 > [!NOTE]
@@ -105,8 +114,8 @@ ux0:/data/Mrpemu/
 - **`×` / `○` / `□` / `△`**：默认映射功能机 `确认(OK)` / `右软键(返回)` / `左软键(菜单)` / `数字键 5`（均可在设置中自由改键）
 - **`L` / `R` 肩键**：默认映射数字键 `1` / `3`（可切换 `4/6`、`7/9`、`* / #`）
 - **中央屏幕触控**：直接映射为功能机屏幕精准触摸点击与拖动
-- **左右侧翼触控**：完整虚拟左/右软键、方向盘及 `0~9 / * / #` 九宫格数字键盘，支持点击底部按钮开启**纯净黑边**或**左右侧翼对调**
-- **`SELECT` 或左上角「菜单」**：暂停游戏并呼出快捷设置浮层
+- **左右侧翼触控**：完整虚拟左/右软键、方向盘及 `0~9 / * / #` 九宫格数字键盘，支持点击底部按钮开启**纯净黑边**或**左右侧翼对调**；游戏唤起文字输入框时自动切换为内置智能 T9 拼音九宫格输入
+- **`SELECT` 或左上角「菜单」**：暂停游戏并呼出快捷设置浮层（支持即时切换 **无 / 高清 / 液晶 / 复古 / 质感** 画面滤镜）
 - **`L + R + △`（组合键）**：实时切换画面纹理滤镜（`像素点采样` / `双线性平滑`）
 - **`L + R + □`（组合键）**：实时切换画面缩放模式（`等比适应` / `1x 整数像素` / `全屏铺满`）
 
@@ -122,14 +131,14 @@ Mrpemu-vita/
 ├── docs/
 │   └── screenshots/             # README 展示用 960×544 真实 UI 与模拟器运行截图
 ├── mrp-vita/                    # PS Vita 宿主工程主体
-│   ├── src/                     # 会话管理、帧邮箱、48kHz 音频合成/混音、配置、在线商店与输入路由
+│   ├── src/                     # 会话管理、帧邮箱、画面滤镜、冒泡协议与加密存储、48kHz 音频合成/混音、配置与商店
 │   ├── bridge/                  # QuickJS 原生桥接层（globalThis.mrp）与 .qbc 字节码编译器
 │   ├── ui/                      # Solid + PocketJS 编写的 960×544 中文图形界面与内置图标/字体资产
 │   ├── vita/                    # PS Vita 原生二进制入口（SceGxm 合成、SceAudioOut、线程亲和度）
 │   ├── data/                    # CA 根证书束与离线商店目录元数据索引（不含任何 .mrp 本体）
 │   ├── scripts/                 # UI 构建、Vita 编译、LiveArea 生成、VPK 打包与结构安全校验脚本
 │   └── tests/                   # 宿主会话、音频重采样、触控与交互自动化测试
-├── skymrp-emu/                  # 深度定制的 Mythroad / SkyEngine 核心库（ARM32 解释器 + Cortex-A9 JIT）
+├── skymrp-emu/                  # 深度定制的 Mythroad / SkyEngine 核心库（ARM32 解释器 + Cortex-A9 JIT + T9 拼音与网络栈）
 ├── pocketjs/                    # PocketJS 界面编译工具链与 PS Vita / Web(WASM) 渲染宿主
 ├── env.sh                       # 跨环境构建辅助脚本（支持本地隔离工具链与标准 CI 环境）
 ├── VERSION                      # 单一版本源（PS Vita APP_VER 格式 XX.YY，如 01.20）

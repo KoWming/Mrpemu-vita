@@ -26,7 +26,7 @@ pub struct EmulatorSettings {
     #[serde(default = "default_zero")]
     pub rotation: u8, // 0, 1 (90°), 2 (180°), 3 (270°)
     #[serde(default = "default_filter")]
-    pub filter: String, // "linear" (双线性平滑) | "point" (邻近点采样)
+    pub filter: String, // "none" (无) | "hd" (高清) | "lcd" (液晶) | "retro" (复古) | "texture" (质感)
     #[serde(default = "default_false")]
     pub show_fps: bool,
     #[serde(default = "default_false")]
@@ -71,7 +71,7 @@ fn default_theme() -> String { "dark".into() }
 fn default_resolution() -> String { "auto".into() }
 fn default_zoom() -> String { "auto".into() }
 fn default_zero() -> u8 { 0 }
-fn default_filter() -> String { "linear".into() }
+fn default_filter() -> String { "none".into() }
 fn default_speed() -> String { "1".into() }
 fn default_heap_size() -> usize { 8192 }
 fn default_keypad_side() -> String { "normal".into() }
@@ -224,7 +224,7 @@ static HOT_ROTATION: AtomicU8 = AtomicU8::new(0);
 static HOT_ZOOM_MODE: AtomicU8 = AtomicU8::new(0); // 0=AspectFit, 1=Integer1x, 2=Fill
 static HOT_SPEED_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32.to_bits()
 static HOT_KEYPAD_REVERSED: AtomicBool = AtomicBool::new(false);
-static HOT_POINT_FILTER: AtomicBool = AtomicBool::new(false);
+static HOT_SCREEN_FILTER: AtomicU8 = AtomicU8::new(0); // ScreenFilter as u8
 static HOT_SHOW_FPS: AtomicBool = AtomicBool::new(false);
 static HOT_PURE_WINGS: AtomicBool = AtomicBool::new(false);
 static HOT_PURE_KEYS: AtomicBool = AtomicBool::new(false);
@@ -255,7 +255,10 @@ fn sync_hot_settings(s: &EmulatorSettings) {
     };
     HOT_SPEED_BITS.store(speed.to_bits(), Ordering::Relaxed);
     HOT_KEYPAD_REVERSED.store(s.keypad_side == "reverse", Ordering::Relaxed);
-    HOT_POINT_FILTER.store(s.filter == "point", Ordering::Relaxed);
+    HOT_SCREEN_FILTER.store(
+        crate::screen_filter::ScreenFilter::from_str_lossy(&s.filter) as u8,
+        Ordering::Relaxed,
+    );
     HOT_SHOW_FPS.store(s.show_fps, Ordering::Relaxed);
     HOT_PURE_WINGS.store(s.pure_wings, Ordering::Relaxed);
     HOT_AUDIO_SIMPLE.store(s.audio_player == "simple", Ordering::Relaxed);
@@ -320,6 +323,27 @@ pub fn get_display_scale_mode() -> DisplayScaleMode {
     }
 }
 
+/// Try parsing an explicit resolution label into guest `(width, height)` pixels.
+/// Returns `None` for `"auto"` or unrecognized values so callers can pick a context-appropriate default.
+pub fn try_parse_screen_size(resolution: &str) -> Option<(u32, u32)> {
+    match resolution.trim().to_ascii_lowercase().as_str() {
+        "320x480" => Some((320, 480)),
+        "320x240" => Some((320, 240)),
+        "176x220" => Some((176, 220)),
+        "240x320" => Some((240, 320)),
+        _ => None,
+    }
+}
+
+/// Parse a configured resolution label into guest `(width, height)` pixels (defaults to `240x320`).
+pub fn parse_screen_size(resolution: &str) -> (u32, u32) {
+    try_parse_screen_size(resolution).unwrap_or((240, 320))
+}
+
+pub fn get_configured_screen_size() -> (u32, u32) {
+    parse_screen_size(&get_current_settings().resolution)
+}
+
 pub fn get_speed_multiplier() -> f32 {
     f32::from_bits(HOT_SPEED_BITS.load(Ordering::Relaxed))
 }
@@ -328,8 +352,12 @@ pub fn is_keypad_reversed() -> bool {
     HOT_KEYPAD_REVERSED.load(Ordering::Relaxed)
 }
 
+pub fn get_screen_filter() -> crate::screen_filter::ScreenFilter {
+    crate::screen_filter::ScreenFilter::from_u8(HOT_SCREEN_FILTER.load(Ordering::Relaxed))
+}
+
 pub fn is_point_filter() -> bool {
-    HOT_POINT_FILTER.load(Ordering::Relaxed)
+    get_screen_filter().uses_point_sampling()
 }
 
 pub fn should_show_fps() -> bool {
@@ -611,8 +639,8 @@ pub fn apply_settings(settings: &EmulatorSettings) {
     crate::audio_player::set_audio_enabled(settings.sound_enabled);
     crate::audio_player::set_audio_volume(settings.sound_volume);
     crate::diagnostics::record(&format!(
-        "settings applied: sound_enabled={} sound_volume={} jit={} heap_kb={}",
-        settings.sound_enabled, settings.sound_volume, settings.jit, settings.heap_size
+        "settings applied: sound_enabled={} sound_volume={} speed={} jit={} heap_kb={}",
+        settings.sound_enabled, settings.sound_volume, settings.speed, settings.jit, settings.heap_size
     ));
 
     #[cfg(feature = "skymrp")]

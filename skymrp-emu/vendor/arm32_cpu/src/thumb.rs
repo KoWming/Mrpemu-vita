@@ -922,7 +922,7 @@ impl Cpu {
                         let new_t = val.get_bit(0);
                         let mask = 1 << cpsr::T;
                         self.reg[reg::CPSR] = (cpsr & !mask) | (new_t << cpsr::T);
-                        self.reg[reg::PC] = val & !1;
+                        self.reg[reg::PC] = val & if new_t == 0 { !3u32 } else { !1u32 };
                     }
                     rem -= 1 << reg;
                 }
@@ -1353,7 +1353,7 @@ impl Cpu {
                             let new_t = val.get_bit(0);
                             let mask = 1 << cpsr::T;
                             self.reg[reg::CPSR] = (cpsr & !mask) | (new_t << cpsr::T);
-                            self.reg[reg::PC] = val & !1;
+                            self.reg[reg::PC] = val & if new_t == 0 { !3u32 } else { !1u32 };
                         }
                     }
 
