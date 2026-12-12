@@ -75,7 +75,7 @@
 
 ### 2. 部署 `data.zip` 运行数据包（必读）
 
-- **运行数据包下载（夸克网盘）**：[https://pan.quark.cn/s/fbbeab382fdc?pwd=sTmL](https://pan.quark.cn/s/fbbeab382fdc?pwd=sTmL)（提取码：`sTmL`）
+- **运行数据包下载（夸克网盘）**：[https://pan.quark.cn/s/fe6704247c69?pwd=du5E](https://pan.quark.cn/s/fe6704247c69?pwd=du5E)（提取码：`du5E`）
 - **一键部署方式**：下载后，**将 `data.zip` 数据文件解压至 `ux0:` 根目录下覆盖 `/data` 目录即可**（即自动就位 `ux0:/data/Mrpemu/...`）。
 
 手动整理或新增游戏时的完整目录结构如下：
